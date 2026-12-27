@@ -920,6 +920,7 @@ impl Render for ConsoleView {
                                 div()
                                     .w(px(150.0))
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_color(rgb(pal.text))
                                     .child(team),
                             )
@@ -927,6 +928,7 @@ impl Render for ConsoleView {
                                 div()
                                     .flex_1()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_color(rgb(pal.text))
                                     .child(msg),
                             ),
