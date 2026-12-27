@@ -1,0 +1,19 @@
+[package]
+name = "renku-console"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Log Viewer & System Console for RenkuOS built on GPUI (gpui.rs)"
+
+[[bin]]
+name = "renku-console"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-window = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

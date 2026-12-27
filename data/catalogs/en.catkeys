@@ -1,0 +1,13 @@
+1	en	application/x-vnd.RenkuOS-Console	0
+Streaming	Console		Streaming
+Paused	Console		Paused
+Clear	Console		Clear
+Export…	Console		Export…
+Filter logs (Ctrl+F)…	Console		Filter logs (Ctrl+F)…
+SOURCES	Console		SOURCES
+Live System Log	Console		Live System Log
+Kernel & Boot Log	Console		Kernel & Boot Log
+Crash Reports	Console		Crash Reports
+Old Syslog	Console		Old Syslog
+TEAMS & SERVICES	Console		TEAMS & SERVICES
+SAVED FILTERS	Console		SAVED FILTERS

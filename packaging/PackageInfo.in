@@ -1,0 +1,27 @@
+name			renku_console
+version			@VERSION@-1
+architecture	x86_64
+summary			"Log Viewer and System Console for RenkuOS built on GPUI"
+description		"RenkuConsole is a native GPUI system log viewer and crash-report inspector for RenkuOS. Supports live streaming of /var/log/syslog, kernel boot logs, crash report stack-trace inspection, bounded ring-buffer storage, linear-time regex filtering, saved filter presets, atomic JSONL/text export, and .catkeys localization."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_console = @VERSION@
+	app:renkuconsole = @VERSION@
+	cmd:renku_console = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuConsole"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuConsole"
+}

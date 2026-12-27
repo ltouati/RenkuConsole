@@ -1,0 +1,13 @@
+1	ja	application/x-vnd.RenkuOS-Console	0
+Streaming	Console		ストリーミング中
+Paused	Console		一時停止
+Clear	Console		消去
+Export…	Console		書き出し…
+Filter logs (Ctrl+F)…	Console		ログを検索 (Ctrl+F)…
+SOURCES	Console		ソース
+Live System Log	Console		システムログ
+Kernel & Boot Log	Console		カーネル・起動ログ
+Crash Reports	Console		クラッシュレポート
+Old Syslog	Console		旧システムログ
+TEAMS & SERVICES	Console		チームとサービス
+SAVED FILTERS	Console		保存済みフィルタ

@@ -1,0 +1,104 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+#![forbid(unsafe_code)]
+
+mod ui;
+
+use crate::ui::ConsoleView;
+use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_renku::RenkuPlatform;
+use renku_console::i18n::{APP_SIGNATURE, Catalog};
+use renku_console::model::LogSource;
+use renku_kit::HaikuTheme;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn print_help() {
+    println!("RenkuConsole — Log Viewer & System Console for RenkuOS");
+    println!();
+    println!("Usage: renku-console [options]");
+    println!("  --source <syslog|kernel|crashes|old>   Initial log source");
+    println!("  --file <path>                          Open a specific log file");
+    println!("  --demo                                 Load realistic sample logs");
+    println!("  --dark / --light                       Force Dark or Light theme");
+    println!("  --locale <locale>                      Override locale");
+    println!("  -h, --help                             Show this help message");
+}
+
+fn main() -> ExitCode {
+    let mut initial_source = LogSource::LiveSyslog;
+    let mut demo_mode = false;
+    let mut force_dark: Option<bool> = None;
+    let mut locale_override: Option<String> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return ExitCode::SUCCESS;
+            }
+            "--demo" => demo_mode = true,
+            "--dark" => force_dark = Some(true),
+            "--light" => force_dark = Some(false),
+            "--locale" => locale_override = args.next(),
+            "--source" => {
+                if let Some(val) = args.next() {
+                    initial_source = match val.as_str() {
+                        "kernel" => LogSource::KernelBoot,
+                        "crashes" => LogSource::CrashReports,
+                        "old" => LogSource::OldSyslog,
+                        _ => LogSource::LiveSyslog,
+                    };
+                }
+            }
+            "--file" => {
+                if let Some(p) = args.next() {
+                    initial_source = LogSource::CustomFile(PathBuf::from(p));
+                }
+            }
+            other if !other.starts_with('-') => {
+                initial_source = LogSource::CustomFile(PathBuf::from(other));
+            }
+            _ => {}
+        }
+    }
+
+    let catalog = Catalog::load_for_locale(locale_override.as_deref());
+    let platform = match RenkuPlatform::new(APP_SIGNATURE) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to initialize RenkuPlatform: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    Application::with_platform(platform).run(move |cx| {
+        let mut theme = HaikuTheme::from_system();
+        if let Some(dark) = force_dark {
+            theme = if dark {
+                HaikuTheme::dark()
+            } else {
+                HaikuTheme::light()
+            };
+        }
+        let bounds = Bounds::centered(None, size(px(1100.0), px(700.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("RenkuConsole".into()),
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| ConsoleView::new(theme, catalog, initial_source, demo_mode, window, cx))
+        })
+        .detach();
+    });
+
+    ExitCode::SUCCESS
+}
