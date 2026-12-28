@@ -1,13 +1,84 @@
 1	de	application/x-vnd.RenkuOS-Console	0
+File	Console		Datei
+Edit	Console		Bearbeiten
+View	Console		Ansicht
+Action	Console		Aktion
+Open…	Console		Öffnen…
+Open Recent	Console		Zuletzt geöffnet
+No Recent Files	Console		Keine letzten Dateien
+Clear Recent	Console		Liste leeren
+Export as Plain Text…	Console		Als Text exportieren…
+Export as JSONL…	Console		Als JSONL exportieren…
+Page Setup…	Console		Seiteneinrichtung…
+Print…	Console		Drucken…
+Quit	Console		Beenden
+Copy Entry	Console		Eintrag kopieren
+Copy Raw Line	Console		Rohzeile kopieren
+Copy All Filtered	Console		Gefilterte kopieren
+Copy Stack	Console		Stack kopieren
+Find…	Console		Suchen…
+Clear Filters	Console		Filter zurücksetzen
+Show Sidebar	Console		Seitenleiste anzeigen
+Show Inspector	Console		Inspektor anzeigen
+Jump to Live	Console		Zum Live-Ende
 Streaming	Console		Live
 Paused	Console		Pausiert
-Clear	Console		Leeren
-Export…	Console		Exportieren…
-Filter logs (Ctrl+F)…	Console		Protokolle filtern (Ctrl+F)…
+Pause Streaming	Console		Stream pausieren
+Resume Streaming	Console		Stream fortsetzen
+Insert Marker	Console		Markierung einfügen
+Clear Buffer	Console		Puffer leeren
+Reload Source	Console		Quelle neu laden
+All	Console		Alle
+Info	Console		Info
+Warning	Console		Warnung
+Error	Console		Fehler
+Fault	Console		Störung
+Filter logs (Alt+F, -exclude)…	Console		Filtern (Alt+F, -ausschl.)…
+Regex	Console		Regex
+Save	Console		Sichern
+Cancel	Console		Abbrechen
 SOURCES	Console		QUELLEN
 Live System Log	Console		Systemprotokoll
-Kernel & Boot Log	Console		Kernel & Startprotokoll
+Kernel & Boot Log	Console		Kernel & Start
 Crash Reports	Console		Absturzberichte
-Old Syslog	Console		Altes Syslog
-TEAMS & SERVICES	Console		TEAMS & DIENSTE
+Previous Syslog	Console		Vorheriges Protokoll
+SYSTEM & APP LOGS	Console		SYSTEM- & APP-LOGS
+TEAMS & SERVICES	Console		PROZESSE & DIENSTE
 SAVED FILTERS	Console		GESPEICHERTE FILTER
+Errors & Faults	Console		Fehler & Störungen
+Kernel Warnings	Console		Kernel-Warnungen
+Network & Wi-Fi	Console		Netzwerk & WLAN
+LEVEL	Console		STUFE
+TIME	Console		ZEIT
+TEAM	Console		PROZESS
+MESSAGE	Console		MELDUNG
+Loading logs…	Console		Protokolle werden geladen…
+No matching log entries	Console		Keine passenden Einträge
+Select a log entry to inspect details	Console		Eintrag auswählen für Details
+Formatted	Console		Formatiert
+Raw	Console		Rohdaten
+Stack Trace	Console		Stack-Trace
+Marker	Console		Markierung
+Save Filter Preset	Console		Filter speichern
+Enter a name for this filter preset	Console		Namen für diesen Filter eingeben
+Filter name…	Console		Filtername…
+Name cannot be empty	Console		Name darf nicht leer sein
+Showing	Console		Angezeigt:
+of	Console		von
+entries	Console		Einträgen
+buffer	Console		Puffer
+Copied entry to clipboard	Console		Eintrag in Zwischenablage kopiert
+Copied raw line to clipboard	Console		Rohzeile kopiert
+Copied filtered entries to clipboard	Console		Gefilterte Einträge kopiert
+Saved filter preset	Console		Filter gespeichert
+Inserted marker	Console		Markierung eingefügt
+Invalid regex	Console		Ungültiger Regex
+Page Setup updated	Console		Seiteneinrichtung gespeichert
+Printed	Console		Gedruckt
+pages	Console		Seiten
+Print failed	Console		Drucken fehlgeschlagen
+Exported	Console		Exportiert
+Export failed	Console		Export fehlgeschlagen
+Open Log File	Console		Protokolldatei öffnen
+Save filter failed	Console		Filter konnte nicht gespeichert werden
+Failed to open log	Console		Protokoll konnte nicht geöffnet werden

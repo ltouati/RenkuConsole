@@ -1,13 +1,84 @@
 1	en	application/x-vnd.RenkuOS-Console	0
+File	Console		File
+Edit	Console		Edit
+View	Console		View
+Action	Console		Action
+Open…	Console		Open…
+Open Recent	Console		Open Recent
+No Recent Files	Console		No Recent Files
+Clear Recent	Console		Clear Recent
+Export as Plain Text…	Console		Export as Plain Text…
+Export as JSONL…	Console		Export as JSONL…
+Page Setup…	Console		Page Setup…
+Print…	Console		Print…
+Quit	Console		Quit
+Copy Entry	Console		Copy Entry
+Copy Raw Line	Console		Copy Raw Line
+Copy All Filtered	Console		Copy All Filtered
+Copy Stack	Console		Copy Stack
+Find…	Console		Find…
+Clear Filters	Console		Clear Filters
+Show Sidebar	Console		Show Sidebar
+Show Inspector	Console		Show Inspector
+Jump to Live	Console		Jump to Live
 Streaming	Console		Streaming
 Paused	Console		Paused
-Clear	Console		Clear
-Export…	Console		Export…
-Filter logs (Ctrl+F)…	Console		Filter logs (Ctrl+F)…
+Pause Streaming	Console		Pause Streaming
+Resume Streaming	Console		Resume Streaming
+Insert Marker	Console		Insert Marker
+Clear Buffer	Console		Clear Buffer
+Reload Source	Console		Reload Source
+All	Console		All
+Info	Console		Info
+Warning	Console		Warning
+Error	Console		Error
+Fault	Console		Fault
+Filter logs (Alt+F, -exclude)…	Console		Filter logs (Alt+F, -exclude)…
+Regex	Console		Regex
+Save	Console		Save
+Cancel	Console		Cancel
 SOURCES	Console		SOURCES
 Live System Log	Console		Live System Log
 Kernel & Boot Log	Console		Kernel & Boot Log
 Crash Reports	Console		Crash Reports
-Old Syslog	Console		Old Syslog
+Previous Syslog	Console		Previous Syslog
+SYSTEM & APP LOGS	Console		SYSTEM & APP LOGS
 TEAMS & SERVICES	Console		TEAMS & SERVICES
 SAVED FILTERS	Console		SAVED FILTERS
+Errors & Faults	Console		Errors & Faults
+Kernel Warnings	Console		Kernel Warnings
+Network & Wi-Fi	Console		Network & Wi-Fi
+LEVEL	Console		LEVEL
+TIME	Console		TIME
+TEAM	Console		TEAM
+MESSAGE	Console		MESSAGE
+Loading logs…	Console		Loading logs…
+No matching log entries	Console		No matching log entries
+Select a log entry to inspect details	Console		Select a log entry to inspect details
+Formatted	Console		Formatted
+Raw	Console		Raw
+Stack Trace	Console		Stack Trace
+Marker	Console		Marker
+Save Filter Preset	Console		Save Filter Preset
+Enter a name for this filter preset	Console		Enter a name for this filter preset
+Filter name…	Console		Filter name…
+Name cannot be empty	Console		Name cannot be empty
+Showing	Console		Showing
+of	Console		of
+entries	Console		entries
+buffer	Console		buffer
+Copied entry to clipboard	Console		Copied entry to clipboard
+Copied raw line to clipboard	Console		Copied raw line to clipboard
+Copied filtered entries to clipboard	Console		Copied filtered entries to clipboard
+Saved filter preset	Console		Saved filter preset
+Inserted marker	Console		Inserted marker
+Invalid regex	Console		Invalid regex
+Page Setup updated	Console		Page Setup updated
+Printed	Console		Printed
+pages	Console		pages
+Print failed	Console		Print failed
+Exported	Console		Exported
+Export failed	Console		Export failed
+Open Log File	Console		Open Log File
+Save filter failed	Console		Save filter failed
+Failed to open log	Console		Failed to open log

@@ -1,13 +1,84 @@
 1	es	application/x-vnd.RenkuOS-Console	0
+File	Console		Archivo
+Edit	Console		Editar
+View	Console		Ver
+Action	Console		Acción
+Open…	Console		Abrir…
+Open Recent	Console		Abrir recientes
+No Recent Files	Console		Sin archivos recientes
+Clear Recent	Console		Borrar recientes
+Export as Plain Text…	Console		Exportar como texto…
+Export as JSONL…	Console		Exportar como JSONL…
+Page Setup…	Console		Configurar página…
+Print…	Console		Imprimir…
+Quit	Console		Salir
+Copy Entry	Console		Copiar entrada
+Copy Raw Line	Console		Copiar línea sin formato
+Copy All Filtered	Console		Copiar todo (filtrado)
+Copy Stack	Console		Copiar pila
+Find…	Console		Buscar…
+Clear Filters	Console		Limpiar filtros
+Show Sidebar	Console		Mostrar barra lateral
+Show Inspector	Console		Mostrar inspector
+Jump to Live	Console		Ir al directo
 Streaming	Console		En vivo
-Paused	Console		En pausa
-Clear	Console		Limpiar
-Export…	Console		Exportar…
-Filter logs (Ctrl+F)…	Console		Filtrar registros (Ctrl+F)…
-SOURCES	Console		FUENTES
+Paused	Console		Pausado
+Pause Streaming	Console		Pausar transmisión
+Resume Streaming	Console		Reanudar transmisión
+Insert Marker	Console		Insertar marcador
+Clear Buffer	Console		Vaciar búfer
+Reload Source	Console		Recargar origen
+All	Console		Todo
+Info	Console		Info
+Warning	Console		Aviso
+Error	Console		Error
+Fault	Console		Fallo
+Filter logs (Alt+F, -exclude)…	Console		Filtrar (Alt+F, -excluir)…
+Regex	Console		Regex
+Save	Console		Guardar
+Cancel	Console		Cancelar
+SOURCES	Console		ORÍGENES
 Live System Log	Console		Registro del sistema
 Kernel & Boot Log	Console		Núcleo y arranque
 Crash Reports	Console		Informes de fallos
-Old Syslog	Console		Syslog anterior
-TEAMS & SERVICES	Console		EQUIPOS Y SERVICIOS
+Previous Syslog	Console		Registro anterior
+SYSTEM & APP LOGS	Console		REGISTROS Y APPS
+TEAMS & SERVICES	Console		PROCESOS Y SERVICIOS
 SAVED FILTERS	Console		FILTROS GUARDADOS
+Errors & Faults	Console		Errores y fallos
+Kernel Warnings	Console		Avisos del núcleo
+Network & Wi-Fi	Console		Red y Wi-Fi
+LEVEL	Console		NIVEL
+TIME	Console		HORA
+TEAM	Console		PROCESO
+MESSAGE	Console		MENSAJE
+Loading logs…	Console		Cargando registros…
+No matching log entries	Console		No hay entradas coincidentes
+Select a log entry to inspect details	Console		Seleccione una entrada para ver detalles
+Formatted	Console		Formateado
+Raw	Console		Sin formato
+Stack Trace	Console		Traza de pila
+Marker	Console		Marcador
+Save Filter Preset	Console		Guardar filtro
+Enter a name for this filter preset	Console		Introduzca un nombre para este filtro
+Filter name…	Console		Nombre del filtro…
+Name cannot be empty	Console		El nombre no puede estar vacío
+Showing	Console		Mostrando
+of	Console		de
+entries	Console		entradas
+buffer	Console		búfer
+Copied entry to clipboard	Console		Entrada copiada al portapapeles
+Copied raw line to clipboard	Console		Línea sin formato copiada
+Copied filtered entries to clipboard	Console		Entradas filtradas copiadas
+Saved filter preset	Console		Filtro guardado
+Inserted marker	Console		Marcador insertado
+Invalid regex	Console		Regex no válida
+Page Setup updated	Console		Configuración de página guardada
+Printed	Console		Impreso
+pages	Console		páginas
+Print failed	Console		Error al imprimir
+Exported	Console		Exportado
+Export failed	Console		Error al exportar
+Open Log File	Console		Abrir archivo de registro
+Save filter failed	Console		Error al guardar el filtro
+Failed to open log	Console		No se pudo abrir el registro

@@ -1,5 +1,5 @@
 resource app_signature "application/x-vnd.RenkuOS-Console";
-resource app_flags B_SINGLE_LAUNCH;
+resource app_flags B_MULTIPLE_LAUNCH;
 resource app_version {
 	major  = 0,
 	middle = 1,
@@ -8,6 +8,12 @@ resource app_version {
 	internal = 0,
 	short_info = "Console",
 	long_info = "Log Viewer & System Console"
+};
+
+resource file_types message {
+	"types" = "text/x-debug-report",
+	"types" = "text/x-log",
+	"types" = "text/plain"
 };
 
 resource vector_icon {

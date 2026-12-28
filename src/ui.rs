@@ -3,49 +3,124 @@
 
 #![forbid(unsafe_code)]
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, div, px, rgb, rgba, uniform_list,
+    App, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    rgb, rgba,
 };
-use renku_kit::HaikuTheme;
-use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use renku_console::filter::{
-    CompiledQuery, LogFilter, SavedFilter, load_saved_filters, save_saved_filters,
+    CompiledQuery, LogFilter, MAX_SAVED_FILTERS, SavedFilter, load_saved_filters,
+    save_saved_filters,
 };
 use renku_console::i18n::Catalog;
-use renku_console::model::{LogEntry, LogRingBuffer, LogSource, Severity};
-use renku_console::source::{
-    ExportFormat, TailReader, demo_entries, export_entries, load_crash_reports,
+use renku_console::menus::{ConsoleCmd, ConsoleMenuState, build_console_menus};
+use renku_console::model::{
+    LogEntry, LogRingBuffer, LogSource, Severity, SeverityMask, is_report_path,
+    is_unsafe_display_char, safe_ui_scale, sanitize_log_text,
 };
-use std::path::PathBuf;
+use renku_console::print_doc::{MAX_PRINT_PAGES, MAX_PRINT_SNAPSHOT_ENTRIES, PrintDocument};
+use renku_console::recent::RecentLogs;
+use renku_console::source::{
+    DiscoveredLog, ExportFormat, MAX_CLIPBOARD_BYTES, TailReader, count_crash_reports,
+    demo_entries, discover_log_files, export_entries, format_entries_text,
+    is_regular_file_nofollow, load_crash_reports, load_single_crash_report,
+    resolve_previous_syslog_path,
+};
+use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition};
+use renku_kit::{
+    ArrowDirection, DialogAction, DialogSpec, HaikuTheme, MenuBarState, ScrollBarState,
+    flush_evicted_kit_images, renku_arrow, renku_dialog_modal_animated, renku_menu_bar_backdrop,
+    renku_menu_bar_height, renku_menu_bar_with_submenus, renku_vertical_scrollbar, user_home_dir,
+};
+use renku_window::print::{PrintJob, print_page_setup};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SIDEBAR_WIDTH: f32 = 228.0;
-const ROW_HEIGHT: f32 = 26.0;
+const MAX_DRAIN_BATCHES_PER_TICK: usize = 4;
+
+#[derive(Debug, Clone)]
+struct SaveFilterDialog {
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorMode {
+    Formatted,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    Table,
+    Sidebar,
+    Inspector,
+}
+
+struct LoadedSourcePayload {
+    entries: Vec<LogEntry>,
+    crash_count: usize,
+    discovered: Vec<DiscoveredLog>,
+    resolved_path: String,
+    loaded_custom_path: Option<PathBuf>,
+    tail_reader: Option<(TailReader, String)>,
+    error: Option<String>,
+}
 
 pub struct ConsoleView {
     focus_handle: FocusHandle,
     theme: HaikuTheme,
     catalog: Catalog,
     source: LogSource,
+    resolved_source_path: String,
     buffer: LogRingBuffer,
     filter: LogFilter,
     filtered_indices: Vec<usize>,
     regex_error: Option<String>,
     saved_filters: Vec<SavedFilter>,
+    active_saved_filter: Option<usize>,
+    discovered_logs: Vec<DiscoveredLog>,
+    recent_logs: RecentLogs,
     selected_entry_id: Option<u64>,
     streaming: bool,
     auto_scroll: bool,
+    loading: bool,
+    load_gen: u64,
+    marker_seq: u32,
+    show_sidebar: bool,
+    show_inspector: bool,
+    inspector_mode: InspectorMode,
     search_focused: bool,
+    menu_bar: MenuBarState,
+    open_submenu: Option<usize>,
+    save_dialog: Option<SaveFilterDialog>,
     status_toast: Option<(String, Instant)>,
     crash_count: usize,
-    scroll_handle: UniformListScrollHandle,
+    table_scroll: ScrollBarState,
+    sidebar_scroll: ScrollBarState,
+    inspector_scroll: ScrollBarState,
+    active_drag: Option<(DragTarget, f32)>,
     tail_rx: Option<mpsc::Receiver<Vec<LogEntry>>>,
     tail_stop_tx: Option<mpsc::SyncSender<()>>,
+    tail_paused: Arc<AtomicBool>,
     settings_path: Option<PathBuf>,
+    print_settings: Option<Vec<u8>>,
+    printing: bool,
+    exporting: bool,
+    active_filepanel: bool,
+    cancel_print: Arc<AtomicBool>,
     demo_mode: bool,
+}
+
+impl Focusable for ConsoleView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl ConsoleView {
@@ -58,20 +133,28 @@ impl ConsoleView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let settings_path = std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(format!("{h}/config/settings/RenkuConsole/saved_filters.json")));
+        window.focus(&focus_handle, cx);
+
+        let settings_path = default_saved_filters_path();
         let saved_filters = settings_path
             .as_deref()
             .map(load_saved_filters)
             .unwrap_or_else(SavedFilter::built_in_presets);
+        let recent_logs = RecentLogs::load_default();
+
+        let cancel_print = Arc::new(AtomicBool::new(false));
+        let cancel_on_close = Arc::clone(&cancel_print);
+        window.on_window_should_close(cx, move |_win, _cx| {
+            cancel_on_close.store(true, Ordering::SeqCst);
+            true
+        });
+
         let mut view = Self {
             focus_handle,
             theme,
             catalog,
             source: initial_source.clone(),
+            resolved_source_path: String::new(),
             buffer: LogRingBuffer::default(),
             filter: LogFilter {
                 kernel_only: matches!(initial_source, LogSource::KernelBoot),
@@ -80,19 +163,41 @@ impl ConsoleView {
             filtered_indices: Vec::new(),
             regex_error: None,
             saved_filters,
+            active_saved_filter: None,
+            discovered_logs: Vec::new(),
+            recent_logs,
             selected_entry_id: None,
             streaming: true,
             auto_scroll: true,
+            loading: true,
+            load_gen: 0,
+            marker_seq: 0,
+            show_sidebar: true,
+            show_inspector: true,
+            inspector_mode: InspectorMode::Formatted,
             search_focused: false,
+            menu_bar: MenuBarState::new(Vec::new()),
+            open_submenu: None,
+            save_dialog: None,
             status_toast: None,
             crash_count: 0,
-            scroll_handle: UniformListScrollHandle::new(),
+            table_scroll: ScrollBarState::new(),
+            sidebar_scroll: ScrollBarState::new(),
+            inspector_scroll: ScrollBarState::new(),
+            active_drag: None,
             tail_rx: None,
             tail_stop_tx: None,
+            tail_paused: Arc::new(AtomicBool::new(false)),
             settings_path,
+            print_settings: None,
+            printing: false,
+            exporting: false,
+            active_filepanel: false,
+            cancel_print,
             demo_mode,
         };
-        view.load_source(initial_source, demo_mode);
+
+        view.load_source_async(initial_source, demo_mode, cx);
 
         // Background UI wakeup loop: drains live tail batches and expires toasts.
         cx.spawn(async move |this, cx| {
@@ -125,6 +230,10 @@ impl ConsoleView {
         view
     }
 
+    fn ui_scale(&self) -> f32 {
+        safe_ui_scale(self.theme.plain_font_size)
+    }
+
     fn stop_tail_worker(&mut self) {
         if let Some(tx) = self.tail_stop_tx.take() {
             let _ = tx.try_send(());
@@ -134,14 +243,22 @@ impl ConsoleView {
 
     fn start_tail_worker(&mut self, mut reader: TailReader, source_label: String) {
         self.stop_tail_worker();
-        let (tx, rx) = mpsc::sync_channel::<Vec<LogEntry>>(32);
+        let (tx, rx) = mpsc::sync_channel::<Vec<LogEntry>>(4);
         let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
-        std::thread::Builder::new()
+        let paused = Arc::clone(&self.tail_paused);
+        let spawn_res = std::thread::Builder::new()
             .name("renku-console-tail".into())
             .spawn(move || {
                 loop {
-                    if stop_rx.recv_timeout(Duration::from_millis(500)).is_ok() {
+                    // Exit cleanly on both explicit stop signal AND channel disconnect.
+                    if !matches!(
+                        stop_rx.recv_timeout(Duration::from_millis(500)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
                         break;
+                    }
+                    if paused.load(Ordering::Relaxed) {
+                        continue;
                     }
                     match reader.read_new_entries(&source_label) {
                         Ok(batch) if !batch.is_empty() => {
@@ -152,112 +269,106 @@ impl ConsoleView {
                         _ => {}
                     }
                 }
-            })
-            .ok();
-        self.tail_rx = Some(rx);
-        self.tail_stop_tx = Some(stop_tx);
+            });
+        if spawn_res.is_ok() {
+            self.tail_rx = Some(rx);
+            self.tail_stop_tx = Some(stop_tx);
+        }
     }
 
-    fn load_source(&mut self, source: LogSource, demo_mode: bool) {
+    fn load_source_async(&mut self, source: LogSource, demo_mode: bool, cx: &mut Context<Self>) {
         self.stop_tail_worker();
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let seq = self.load_gen;
+        self.demo_mode = demo_mode;
         self.source = source.clone();
+        self.resolved_source_path = sanitize_log_text(&self.source_title());
         self.buffer.clear();
+        self.filtered_indices.clear();
         self.selected_entry_id = None;
+        self.table_scroll.offset = 0;
+        self.inspector_scroll.offset = 0;
         self.filter.kernel_only = matches!(source, LogSource::KernelBoot);
+        self.loading = true;
+        self.auto_scroll = true;
+        self.tail_paused.store(!self.streaming, Ordering::Relaxed);
+        let can_tail = source.supports_live_tail();
+        cx.notify();
 
-        // Count crash reports across standard Haiku locations.
-        let crash_dirs = vec![
-            PathBuf::from("/var/log/debug_reports"),
-            PathBuf::from("/boot/home/Desktop"),
-        ];
-        let crashes = load_crash_reports(&crash_dirs);
-        self.crash_count = crashes.len();
+        cx.spawn(async move |this, cx| {
+            let payload = cx
+                .background_executor()
+                .spawn(async move { load_source_blocking(&source, demo_mode, can_tail) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.load_gen != seq {
+                    return;
+                }
+                view.loading = false;
+                view.crash_count = payload.crash_count;
+                view.discovered_logs = payload.discovered;
+                view.resolved_source_path = payload.resolved_path;
+                for entry in payload.entries {
+                    view.buffer.push(entry);
+                }
+                if let Some(err) = payload.error {
+                    view.set_toast(format!("{}: {}", view.catalog.tr("Failed to open log"), err));
+                }
+                // Only record custom file into RecentLogs AFTER open_regular_nofollow succeeded!
+                if let Some(valid_path) = payload.loaded_custom_path {
+                    view.recent_logs.record(valid_path);
+                    let to_save = view.recent_logs.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            to_save.save_default();
+                        })
+                        .detach();
+                }
+                view.rebuild_filtered();
+                view.jump_to_live_end();
+                if let Some((reader, label)) = payload.tail_reader {
+                    view.tail_paused.store(!view.streaming, Ordering::Relaxed);
+                    view.start_tail_worker(reader, label);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
-        match &source {
-            LogSource::CrashReports => {
-                for c in crashes {
-                    self.buffer.push(c);
-                }
-                if self.buffer.is_empty() && demo_mode {
-                    for e in demo_entries().into_iter().filter(|e| !e.crash_frames.is_empty()) {
-                        self.buffer.push(e);
-                    }
-                }
-            }
-            LogSource::LiveSyslog | LogSource::KernelBoot => {
-                let syslog = PathBuf::from("/var/log/syslog");
-                if !demo_mode && syslog.is_file() {
-                    let mut reader = TailReader::new(syslog);
-                    if let Ok(entries) = reader.read_new_entries("/var/log/syslog") {
-                        for e in entries {
-                            self.buffer.push(e);
-                        }
-                    }
-                    if self.streaming {
-                        self.start_tail_worker(reader, "/var/log/syslog".into());
-                    }
-                } else {
-                    for e in demo_entries() {
-                        self.buffer.push(e);
-                    }
-                    self.crash_count = self.crash_count.max(1);
-                }
-            }
-            LogSource::OldSyslog => {
-                let old = PathBuf::from("/var/log/syslog.old");
-                if old.is_file() {
-                    let mut reader = TailReader::new(old);
-                    if let Ok(entries) = reader.read_new_entries("/var/log/syslog.old") {
-                        for e in entries {
-                            self.buffer.push(e);
-                        }
-                    }
-                } else if demo_mode {
-                    for e in demo_entries() {
-                        self.buffer.push(e);
-                    }
-                }
-            }
-            LogSource::CustomFile(path) => {
-                let mut reader = TailReader::new(path.clone());
-                let label = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                if let Ok(entries) = reader.read_new_entries(&label) {
-                    for e in entries {
-                        self.buffer.push(e);
-                    }
-                }
-            }
-        }
-
-        self.rebuild_filtered();
-        if let Some(&first_idx) = self.filtered_indices.last()
-            && let Some(entry) = self.buffer.get(first_idx)
+    fn jump_to_live_end(&mut self) {
+        self.auto_scroll = true;
+        if let Some(&last_buf_idx) = self.filtered_indices.last()
+            && let Some(entry) = self.buffer.get(last_buf_idx)
         {
             self.selected_entry_id = Some(entry.id);
         }
+        self.table_scroll.offset = self.table_scroll.max_offset();
+        self.inspector_scroll.offset = 0;
     }
 
     fn drain_tail(&mut self) -> bool {
-        if !self.streaming {
+        if !self.streaming || !self.source.supports_live_tail() {
             return false;
         }
         let mut added = false;
         if let Some(rx) = &self.tail_rx {
-            while let Ok(batch) = rx.try_recv() {
-                for entry in batch {
-                    self.buffer.push(entry);
-                    added = true;
+            for _ in 0..MAX_DRAIN_BATCHES_PER_TICK {
+                match rx.try_recv() {
+                    Ok(batch) => {
+                        for entry in batch {
+                            self.buffer.push(entry);
+                            added = true;
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
         }
         if added {
             self.rebuild_filtered();
-            if self.auto_scroll && !self.filtered_indices.is_empty() {
-                self.scroll_handle
-                    .scroll_to_item(self.filtered_indices.len().saturating_sub(1), gpui::ScrollStrategy::Bottom);
+            if self.auto_scroll {
+                self.table_scroll.offset = self.table_scroll.max_offset();
             }
         }
         added
@@ -275,93 +386,110 @@ impl ConsoleView {
                 self.filtered_indices.push(idx);
             }
         }
+        self.table_scroll.update_bounds(
+            self.filtered_indices.len(),
+            self.table_scroll.visible_items.max(1),
+        );
+
+        let sel_visible = self.selected_entry_id.is_some_and(|id| {
+            self.filtered_indices
+                .iter()
+                .any(|&buf_idx| self.buffer.get(buf_idx).is_some_and(|e| e.id == id))
+        });
+        if !sel_visible {
+            self.selected_entry_id = self
+                .filtered_indices
+                .last()
+                .and_then(|&buf_idx| self.buffer.get(buf_idx))
+                .map(|e| e.id);
+            self.inspector_scroll.offset = 0;
+        }
     }
 
     fn selected_entry(&self) -> Option<&LogEntry> {
         let target = self.selected_entry_id?;
-        self.buffer.iter().find(|e| e.id == target)
+        self.buffer.get_by_id(target)
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.status_toast = Some((msg.into(), Instant::now()));
+        self.status_toast = Some((sanitize_log_text(&msg.into()), Instant::now()));
     }
 
-    fn handle_export(&mut self, cx: &mut Context<Self>) {
-        let entries: Vec<LogEntry> = self
-            .filtered_indices
-            .iter()
-            .filter_map(|&idx| self.buffer.get(idx).cloned())
-            .collect();
+    fn insert_marker(&mut self) {
+        self.marker_seq = self.marker_seq.saturating_add(1);
+        let ts = current_local_hms();
+        let label = format!("{} #{}", self.catalog.tr("Marker"), self.marker_seq);
+        let id = self.buffer.push(LogEntry::marker(ts, label));
+        self.rebuild_filtered();
+        self.selected_entry_id = Some(id);
+        self.auto_scroll = true;
+        self.table_scroll.offset = self.table_scroll.max_offset();
+        self.set_toast(self.catalog.tr("Inserted marker").to_string());
+    }
+
+    fn toggle_streaming(&mut self, cx: &mut Context<Self>) {
+        if !self.source.supports_live_tail() {
+            return;
+        }
+        self.streaming = !self.streaming;
+        self.tail_paused.store(!self.streaming, Ordering::Relaxed);
+        // If resuming when no worker exists yet (e.g., initial file did not exist on load),
+        // initialize a fresh TailReader at EOF on the background executor (zero UI-thread I/O).
+        if self.streaming
+            && self.tail_rx.is_none()
+            && !self.demo_mode
+            && let Some(path) = self.source.default_path()
+        {
+            let seq = self.load_gen;
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let label = sanitize_log_text(&path.display().to_string());
+                        let mut reader = TailReader::new(path);
+                        reader.seek_to_eof().map(|()| (reader, label))
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.load_gen == seq
+                        && view.streaming
+                        && view.tail_rx.is_none()
+                        && let Ok((reader, label)) = res
+                    {
+                        view.start_tail_worker(reader, label);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn clear_all_filters(&mut self) {
+        self.filter.severities = SeverityMask::ALL;
+        self.filter.team = None;
+        self.filter.excluded_teams.clear();
+        self.filter.query.clear();
+        self.filter.use_regex = false;
+        self.active_saved_filter = None;
+        self.rebuild_filtered();
+    }
+
+    fn open_file_panel(&mut self, cx: &mut Context<Self>) {
+        if self.active_filepanel {
+            return;
+        }
+        self.active_filepanel = true;
+        let title = self.catalog.tr("Open Log File").to_string();
         cx.spawn(async move |this, cx| {
             let chosen = cx
                 .background_executor()
-                .spawn(async move {
-                    let bin = std::path::Path::new("/boot/system/bin/filepanel");
-                    if bin.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                        let mut cmd = std::process::Command::new(bin);
-                        cmd.arg("-s")
-                            .arg("-t")
-                            .arg("Export Logs")
-                            .arg("-n")
-                            .arg("console-export.jsonl")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::null());
-                        if let Ok(home) = std::env::var("HOME")
-                            && !home.is_empty()
-                            && !home.starts_with('-')
-                            && std::path::Path::new(&home).is_absolute()
-                        {
-                            let desktop = PathBuf::from(format!("{home}/Desktop"));
-                            if desktop.is_dir() {
-                                cmd.arg("-d").arg(&desktop);
-                            }
-                        }
-                        if let Ok(mut child) = cmd.spawn() {
-                            let mut buf = Vec::new();
-                            if let Some(stdout) = child.stdout.take() {
-                                use std::io::Read;
-                                let _ = stdout.take(4096).read_to_end(&mut buf);
-                            }
-                            let _ = child.wait();
-                            let line = String::from_utf8_lossy(&buf)
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            return if line.is_empty() {
-                                Ok(None)
-                            } else {
-                                Ok(Some(PathBuf::from(line)))
-                            };
-                        }
-                    }
-                    let Ok(home) = std::env::var("HOME") else {
-                        return Err("Export skipped: HOME is not set".to_string());
-                    };
-                    if home.is_empty() {
-                        return Err("Export skipped: HOME is empty".to_string());
-                    }
-                    Ok(Some(PathBuf::from(format!(
-                        "{home}/Desktop/console-export.jsonl"
-                    ))))
-                })
+                .spawn(async move { run_haiku_filepanel_open(&title) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                match chosen {
-                    Ok(Some(target)) => {
-                        let refs: Vec<&LogEntry> = entries.iter().collect();
-                        match export_entries(&target, &refs, ExportFormat::JsonLines) {
-                            Ok(n) => view.set_toast(format!(
-                                "Exported {n} entries to {}",
-                                target.display()
-                            )),
-                            Err(e) => view.set_toast(format!("Export failed: {e}")),
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => view.set_toast(e),
+                view.active_filepanel = false;
+                if let Some(path) = chosen {
+                    view.load_source_async(LogSource::CustomFile(path), false, cx);
                 }
                 cx.notify();
             });
@@ -369,61 +497,483 @@ impl ConsoleView {
         .detach();
     }
 
-    fn save_current_filter(&mut self) {
-        let name = if !self.filter.query.trim().is_empty() {
+    fn handle_export(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        if self.exporting || self.active_filepanel || self.filtered_indices.is_empty() {
+            return;
+        }
+        self.exporting = true;
+        self.active_filepanel = true;
+        let entries: Vec<LogEntry> = self
+            .filtered_indices
+            .iter()
+            .filter_map(|&idx| self.buffer.get(idx).cloned())
+            .collect();
+        let default_name = match format {
+            ExportFormat::Text => "console-export.log",
+            ExportFormat::JsonLines => "console-export.jsonl",
+        };
+        let title = match format {
+            ExportFormat::Text => self.catalog.tr("Export as Plain Text…").to_string(),
+            ExportFormat::JsonLines => self.catalog.tr("Export as JSONL…").to_string(),
+        };
+        let ok_word = self.catalog.tr("Exported").to_string();
+        let entries_word = self.catalog.tr("entries").to_string();
+        let fail_word = self.catalog.tr("Export failed").to_string();
+
+        cx.spawn(async move |this, cx| {
+            // Run BOTH filepanel AND streaming export + fsync on the background executor!
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(target) = run_haiku_filepanel_save(&title, default_name)? else {
+                        return Ok(None);
+                    };
+                    let refs: Vec<&LogEntry> = entries.iter().collect();
+                    let count = export_entries(&target, &refs, format)?;
+                    Ok::<Option<(PathBuf, usize)>, String>(Some((target, count)))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.exporting = false;
+                view.active_filepanel = false;
+                match outcome {
+                    Ok(Some((target, n))) => view.set_toast(format!(
+                        "{ok_word} {n} {entries_word} -> {}",
+                        target.display()
+                    )),
+                    Ok(None) => {}
+                    Err(e) => view.set_toast(format!("{fail_word}: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_page_setup(&mut self, cx: &mut Context<Self>) {
+        if self.printing {
+            return;
+        }
+        self.printing = true;
+        let current = self.print_settings.clone();
+        let title = self.source_title();
+        let ok_msg = self.catalog.tr("Page Setup updated").to_string();
+        let fail_prefix = self.catalog.tr("Print failed").to_string();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { print_page_setup(&title, current.as_deref()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.printing = false;
+                match res {
+                    Ok(Some(bytes)) => {
+                        view.print_settings = Some(bytes);
+                        view.set_toast(ok_msg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => view.set_toast(format!("{fail_prefix}: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_print(&mut self, cx: &mut Context<Self>) {
+        if self.printing || self.filtered_indices.is_empty() {
+            return;
+        }
+        self.printing = true;
+        self.cancel_print.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.cancel_print);
+        let current = self.print_settings.clone();
+        let title = self.source_title();
+        // Cap snapshot entries to MAX_PRINT_SNAPSHOT_ENTRIES (never clones 64 MiB on UI thread)
+        let entries: Vec<LogEntry> = self
+            .filtered_indices
+            .iter()
+            .take(MAX_PRINT_SNAPSHOT_ENTRIES)
+            .filter_map(|&idx| self.buffer.get(idx).cloned())
+            .collect();
+        let printed_word = self.catalog.tr("Printed").to_string();
+        let pages_word = self.catalog.tr("pages").to_string();
+        let fail_prefix = self.catalog.tr("Print failed").to_string();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // Pass MAX_PRINT_PAGES so Landscape / custom paper sizes never truncate pages!
+                    let configured =
+                        PrintJob::configure(&title, current.as_deref(), MAX_PRINT_PAGES)?;
+                    let Some((mut job, info, updated_settings)) = configured else {
+                        return Ok(None);
+                    };
+                    if cancel.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    // Paginate ONCE against the exact printer page bounds.
+                    let doc = PrintDocument::build(
+                        &title,
+                        &entries,
+                        info.printable_width_pt,
+                        info.printable_height_pt,
+                    );
+                    let exact_total = doc.total_pages();
+                    if info.first_page > exact_total {
+                        return Err(format!(
+                            "Selected start page {} exceeds document length ({exact_total})",
+                            info.first_page
+                        ));
+                    }
+                    let first = info.first_page.max(1);
+                    let last = info.last_page.min(exact_total);
+                    job.begin()?;
+                    let mut spooled = 0usize;
+                    for page_num in first..=last {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Ok(None);
+                        }
+                        let rendered = doc.render_page(page_num);
+                        job.spool_rgba_page(&rendered.rgba, rendered.width, rendered.height)?;
+                        spooled += 1;
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    job.commit()?;
+                    Ok::<Option<(usize, Vec<u8>)>, String>(Some((spooled, updated_settings)))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.printing = false;
+                match result {
+                    Ok(Some((spooled, updated))) => {
+                        view.print_settings = Some(updated);
+                        view.set_toast(format!("{printed_word} {spooled} {pages_word}"));
+                    }
+                    Ok(None) => {}
+                    Err(e) => view.set_toast(format!("{fail_prefix}: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn source_title(&self) -> String {
+        match &self.source {
+            LogSource::LiveSyslog => self.catalog.tr("Live System Log").to_string(),
+            LogSource::KernelBoot => self.catalog.tr("Kernel & Boot Log").to_string(),
+            LogSource::CrashReports => self.catalog.tr("Crash Reports").to_string(),
+            LogSource::OldSyslog => self.catalog.tr("Previous Syslog").to_string(),
+            LogSource::CustomFile(p) => sanitize_log_text(
+                &p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string()),
+            ),
+        }
+    }
+
+    fn open_save_filter_dialog(&mut self) {
+        let suggested = if !self.filter.query.trim().is_empty() {
             self.filter.query.trim().to_string()
         } else if let Some(ref t) = self.filter.team {
             format!("Team: {t}")
-        } else if let Some(sev) = self.filter.severity {
-            format!("Level: {}", sev.label())
+        } else if let Some(s) = self.filter.severities.to_preset_str() {
+            format!("Level: {s}")
         } else {
-            return;
+            String::new()
         };
-        let sf = SavedFilter {
-            name,
-            query: self.filter.query.clone(),
-            use_regex: self.filter.use_regex,
-            severity: self.filter.severity.map(|s| s.as_str().to_string()),
-            team: self.filter.team.clone(),
-        };
-        if self.saved_filters.len() >= 32 {
-            self.saved_filters.remove(0);
-        }
-        self.saved_filters.push(sf);
-        if let Some(ref path) = self.settings_path
-            && let Err(e) = save_saved_filters(path, &self.saved_filters)
-        {
-            self.set_toast(format!("Save filter failed: {e}"));
-            return;
-        }
-        self.set_toast("Saved filter preset");
+        self.save_dialog = Some(SaveFilterDialog {
+            name: suggested,
+            error: None,
+        });
+        self.search_focused = false;
+        self.menu_bar.close();
+        self.open_submenu = None;
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        if key == "escape" {
-            self.search_focused = false;
-            self.filter.query.clear();
-            self.rebuild_filtered();
-            cx.notify();
+    fn confirm_save_filter_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut dlg) = self.save_dialog else {
+            return;
+        };
+        let clean_name = sanitize_log_text(dlg.name.trim());
+        if clean_name.is_empty() {
+            dlg.error = Some(self.catalog.tr("Name cannot be empty").to_string());
             return;
         }
-        if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
-            if key == "f" {
-                self.search_focused = true;
-                cx.notify();
-                return;
+        let mut excluded: Vec<String> = self.filter.excluded_teams.iter().cloned().collect();
+        excluded.sort();
+        let sf = SavedFilter {
+            name: clean_name,
+            query: self.filter.query.clone(),
+            use_regex: self.filter.use_regex,
+            severity: self.filter.severities.to_preset_str(),
+            team: self.filter.team.clone(),
+            excluded_teams: excluded,
+            built_in: false,
+        };
+        if self.saved_filters.len() >= MAX_SAVED_FILTERS {
+            if let Some(pos) = self.saved_filters.iter().position(|f| !f.built_in) {
+                self.saved_filters.remove(pos);
+            } else {
+                self.saved_filters.remove(0);
             }
-            if key == "k" {
+        }
+        self.saved_filters.push(sf);
+        self.active_saved_filter = Some(self.saved_filters.len().saturating_sub(1));
+        self.save_dialog = None;
+
+        if let Some(path) = self.settings_path.clone() {
+            let snapshot = self.saved_filters.clone();
+            let fail_prefix = self.catalog.tr("Save filter failed").to_string();
+            let ok_msg = self.catalog.tr("Saved filter preset").to_string();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { save_saved_filters(&path, &snapshot) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    match res {
+                        Ok(()) => view.set_toast(ok_msg),
+                        Err(e) => view.set_toast(format!("{fail_prefix}: {e}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.set_toast(self.catalog.tr("Saved filter preset").to_string());
+        }
+    }
+
+    fn delete_saved_filter(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.saved_filters.len() || self.saved_filters[index].built_in {
+            return;
+        }
+        self.saved_filters.remove(index);
+        if self.active_saved_filter == Some(index) {
+            self.active_saved_filter = None;
+        } else if let Some(active) = self.active_saved_filter
+            && active > index
+        {
+            self.active_saved_filter = Some(active - 1);
+        }
+        if let Some(path) = self.settings_path.clone() {
+            let snapshot = self.saved_filters.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = save_saved_filters(&path, &snapshot);
+                })
+                .detach();
+        }
+    }
+
+    fn apply_saved_filter(&mut self, idx: usize) {
+        let Some(sf) = self.saved_filters.get(idx).cloned() else {
+            return;
+        };
+        self.active_saved_filter = Some(idx);
+        self.filter.query = sf.query;
+        self.filter.use_regex = sf.use_regex;
+        self.filter.team = sf.team;
+        self.filter.excluded_teams = sf
+            .excluded_teams
+            .into_iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        self.filter.kernel_only = matches!(self.source, LogSource::KernelBoot);
+        self.filter.severities = SeverityMask::from_preset_str(sf.severity.as_deref());
+        self.rebuild_filtered();
+    }
+
+    fn dispatch_cmd(&mut self, cmd: ConsoleCmd, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_bar.close();
+        self.open_submenu = None;
+        match cmd {
+            ConsoleCmd::OpenFile => self.open_file_panel(cx),
+            ConsoleCmd::OpenRecent(idx) => {
+                if let Some(path) = self.recent_logs.entries().get(idx).cloned() {
+                    if is_regular_file_nofollow(&path) {
+                        self.load_source_async(LogSource::CustomFile(path), false, cx);
+                    } else {
+                        self.recent_logs.remove(&path);
+                        let to_save = self.recent_logs.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                to_save.save_default();
+                            })
+                            .detach();
+                        self.set_toast(self.catalog.tr("Failed to open log").to_string());
+                    }
+                }
+            }
+            ConsoleCmd::ClearRecent => {
+                self.recent_logs.clear();
+                let to_save = self.recent_logs.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        to_save.save_default();
+                    })
+                    .detach();
+            }
+            ConsoleCmd::ExportText => self.handle_export(ExportFormat::Text, cx),
+            ConsoleCmd::ExportJsonLines => self.handle_export(ExportFormat::JsonLines, cx),
+            ConsoleCmd::PageSetup => self.handle_page_setup(cx),
+            ConsoleCmd::Print => self.handle_print(cx),
+            ConsoleCmd::Quit => {
+                self.cancel_print.store(true, Ordering::SeqCst);
+                self.stop_tail_worker();
+                window.remove_window();
+            }
+            ConsoleCmd::CopyEntry => {
+                if let Some(e) = self.selected_entry() {
+                    let payload = if e.crash_frames.is_empty() {
+                        e.raw_line.clone()
+                    } else {
+                        format!("{}\n{}", e.message, e.crash_frames.join("\n"))
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(payload));
+                    self.set_toast(self.catalog.tr("Copied entry to clipboard").to_string());
+                }
+            }
+            ConsoleCmd::CopyRawLine => {
+                if let Some(e) = self.selected_entry() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(e.raw_line.clone()));
+                    self.set_toast(self.catalog.tr("Copied raw line to clipboard").to_string());
+                }
+            }
+            ConsoleCmd::CopyAllFiltered => {
+                let refs: Vec<&LogEntry> = self
+                    .filtered_indices
+                    .iter()
+                    .filter_map(|&idx| self.buffer.get(idx))
+                    .collect();
+                if !refs.is_empty() {
+                    let (text, count) = format_entries_text(&refs, MAX_CLIPBOARD_BYTES);
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.set_toast(format!(
+                        "{} ({count})",
+                        self.catalog.tr("Copied filtered entries to clipboard")
+                    ));
+                }
+            }
+            ConsoleCmd::FocusSearch => {
+                self.search_focused = true;
+            }
+            ConsoleCmd::ClearFilters => self.clear_all_filters(),
+            ConsoleCmd::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+            }
+            ConsoleCmd::ToggleInspector => {
+                self.show_inspector = !self.show_inspector;
+            }
+            ConsoleCmd::JumpToLive => self.jump_to_live_end(),
+            ConsoleCmd::ToggleStreaming => self.toggle_streaming(cx),
+            ConsoleCmd::InsertMarker => self.insert_marker(),
+            ConsoleCmd::ReloadSource => {
+                let src = self.source.clone();
+                let demo = self.demo_mode;
+                self.load_source_async(src, demo, cx);
+            }
+            ConsoleCmd::ClearBuffer => {
                 self.buffer.clear();
                 self.filtered_indices.clear();
                 self.selected_entry_id = None;
-                cx.notify();
-                return;
+                self.auto_scroll = true;
+                self.table_scroll
+                    .update_bounds(0, self.table_scroll.visible_items.max(1));
+                self.inspector_scroll.offset = 0;
             }
         }
-        if key == "up" || key == "down" {
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let shortcut_mod = mods.alt || mods.control || mods.platform;
+
+        // Route keyboard input into the Save Filter modal dialog when open.
+        if self.save_dialog.is_some() {
+            match key {
+                "escape" => {
+                    self.save_dialog = None;
+                }
+                "enter" => {
+                    self.confirm_save_filter_dialog(cx);
+                }
+                "backspace" => {
+                    if let Some(ref mut dlg) = self.save_dialog {
+                        dlg.name.pop();
+                        dlg.error = None;
+                    }
+                }
+                _ if !shortcut_mod => {
+                    if let Some(ch) = event.keystroke.key_char.as_deref()
+                        && !ch.chars().all(|c| c.is_control())
+                        && let Some(ref mut dlg) = self.save_dialog
+                        && dlg.name.chars().count() < 48
+                    {
+                        dlg.name.push_str(ch);
+                        dlg.error = None;
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        if key == "escape" {
+            if self.menu_bar.open_menu.is_some() {
+                self.menu_bar.close();
+                self.open_submenu = None;
+            } else if self.search_focused || !self.filter.query.is_empty() {
+                self.search_focused = false;
+                self.filter.query.clear();
+                self.active_saved_filter = None;
+                self.rebuild_filtered();
+            }
+            cx.notify();
+            return;
+        }
+
+        if shortcut_mod {
+            let cmd = match key {
+                "o" => Some(ConsoleCmd::OpenFile),
+                "e" => Some(ConsoleCmd::ExportText),
+                "p" => Some(ConsoleCmd::Print),
+                "q" => Some(ConsoleCmd::Quit),
+                "c" => Some(ConsoleCmd::CopyEntry),
+                "f" => Some(ConsoleCmd::FocusSearch),
+                "b" => Some(ConsoleCmd::ToggleSidebar),
+                "i" => Some(ConsoleCmd::ToggleInspector),
+                "l" => Some(ConsoleCmd::JumpToLive),
+                "s" => Some(ConsoleCmd::ToggleStreaming),
+                "m" => Some(ConsoleCmd::InsertMarker),
+                "r" => Some(ConsoleCmd::ReloadSource),
+                "k" => Some(ConsoleCmd::ClearBuffer),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                self.dispatch_cmd(c, window, cx);
+                return;
+            }
+            // Do not type unmapped Alt+/Ctrl+ combinations into the search input.
+            return;
+        }
+
+        if matches!(key, "up" | "down" | "pageup" | "pagedown" | "home" | "end") {
             if !self.filtered_indices.is_empty() {
+                let len = self.filtered_indices.len();
+                let page = self.table_scroll.visible_items.max(1);
                 let cur_pos = self
                     .selected_entry_id
                     .and_then(|id| {
@@ -431,37 +981,82 @@ impl ConsoleView {
                             self.buffer.get(buf_idx).is_some_and(|e| e.id == id)
                         })
                     })
-                    .unwrap_or(0);
-                let next_pos = if key == "up" {
-                    cur_pos.saturating_sub(1)
-                } else {
-                    (cur_pos + 1).min(self.filtered_indices.len().saturating_sub(1))
+                    .unwrap_or(len.saturating_sub(1));
+                let next_pos = match key {
+                    "up" => cur_pos.saturating_sub(1),
+                    "down" => (cur_pos + 1).min(len - 1),
+                    "pageup" => cur_pos.saturating_sub(page),
+                    "pagedown" => (cur_pos + page).min(len - 1),
+                    "home" => 0,
+                    "end" => len - 1,
+                    _ => cur_pos,
                 };
                 if let Some(&buf_idx) = self.filtered_indices.get(next_pos)
                     && let Some(entry) = self.buffer.get(buf_idx)
                 {
                     self.selected_entry_id = Some(entry.id);
-                    self.auto_scroll = false;
-                    self.scroll_handle
-                        .scroll_to_item(next_pos, gpui::ScrollStrategy::Nearest);
+                    self.inspector_scroll.offset = 0;
+                    self.table_scroll.ensure_visible(next_pos);
+                    self.auto_scroll = next_pos + 1 >= len;
                 }
                 cx.notify();
             }
             return;
         }
+
         if self.search_focused {
             if key == "backspace" {
                 self.filter.query.pop();
+                self.active_saved_filter = None;
                 self.rebuild_filtered();
                 cx.notify();
             } else if let Some(ch) = event.keystroke.key_char.as_deref()
                 && !ch.chars().all(|c| c.is_control())
-                && self.filter.query.len() < 128
+                && self.filter.query.chars().count() < 128
             {
                 self.filter.query.push_str(ch);
+                self.active_saved_filter = None;
                 self.rebuild_filtered();
                 cx.notify();
             }
+        }
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((target, travel)) = self.active_drag else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.active_drag = None;
+            self.table_scroll.end_drag();
+            self.sidebar_scroll.end_drag();
+            self.inspector_scroll.end_drag();
+            cx.notify();
+            return;
+        }
+        let y = f32::from(ev.position.y);
+        let changed = match target {
+            DragTarget::Table => {
+                let c = self.table_scroll.drag_to(y, travel);
+                if c {
+                    self.auto_scroll = self.table_scroll.offset >= self.table_scroll.max_offset();
+                }
+                c
+            }
+            DragTarget::Sidebar => self.sidebar_scroll.drag_to(y, travel),
+            DragTarget::Inspector => self.inspector_scroll.drag_to(y, travel),
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_drag.take().is_some() {
+            self.table_scroll.end_drag();
+            self.sidebar_scroll.end_drag();
+            self.inspector_scroll.end_drag();
+            cx.notify();
         }
     }
 
@@ -480,6 +1075,8 @@ impl ConsoleView {
                 muted: 0x9BA3B0,
                 accent: 0x4A90E2,
                 input_bg: 0x151619,
+                danger_bg: 0x4B2228,
+                danger_fg: 0xFF8A94,
             }
         } else {
             ConsolePalette {
@@ -495,6 +1092,8 @@ impl ConsoleView {
                 muted: 0x5E6570,
                 accent: 0x2F7CF6,
                 input_bg: 0xFFFFFF,
+                danger_bg: 0xFDECEE,
+                danger_fg: 0xB42318,
             }
         }
     }
@@ -514,16 +1113,24 @@ struct ConsolePalette {
     muted: u32,
     accent: u32,
     input_bg: u32,
+    danger_bg: u32,
+    danger_fg: u32,
 }
 
 impl Drop for ConsoleView {
     fn drop(&mut self) {
+        self.cancel_print.store(true, Ordering::SeqCst);
         self.stop_tail_worker();
     }
 }
 
 impl Render for ConsoleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        flush_evicted_kit_images(window, cx);
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+
         self.drain_tail();
         if let Some((_, ts)) = &self.status_toast
             && ts.elapsed() > Duration::from_secs(4)
@@ -532,173 +1139,331 @@ impl Render for ConsoleView {
         }
 
         let pal = self.colors();
+        let s = self.ui_scale();
+        let vp = window.viewport_size();
+        let vp_h = f32::from(vp.height).max(400.0);
+        let vp_w = f32::from(vp.width).max(600.0);
+
+        let menu_bar_h = renku_menu_bar_height(&self.theme);
+        let filter_bar_h = (42.0 * s).round();
+        let table_header_h = (28.0 * s).round();
+        let status_bar_h = (26.0 * s).round();
+        let row_h = (28.0 * s).round();
+        let sidebar_w = (240.0 * s).round();
+        let body_h = (vp_h - menu_bar_h - filter_bar_h - status_bar_h).max(160.0);
+        // Clamp inspector height to <= 35% of body so 2x HiDPI on short screens never crushes the table.
+        let inspector_h = if self.show_inspector {
+            (196.0 * s).round().min((body_h * 0.35).round()).max(96.0)
+        } else {
+            0.0
+        };
+
+        let table_view_h = (body_h - table_header_h - inspector_h).max(row_h * 3.0);
+        let visible_rows = ((table_view_h / row_h).floor() as usize).max(1);
+        let was_at_bottom = self.auto_scroll;
+        self.table_scroll
+            .update_bounds(self.filtered_indices.len(), visible_rows);
+        if was_at_bottom && !self.filtered_indices.is_empty() {
+            self.table_scroll.offset = self.table_scroll.max_offset();
+        }
+
         let counts = self.buffer.counts();
-        let top_teams = self.buffer.top_teams(6);
+        let top_teams = if self.show_sidebar {
+            self.buffer.top_teams(8)
+        } else {
+            Vec::new()
+        };
         let filtered_len = self.filtered_indices.len();
         let total_len = self.buffer.len();
         let mem_kib = self.buffer.total_bytes() / 1024;
         let selected_entry = self.selected_entry().cloned();
+        let can_stream = self.source.supports_live_tail();
 
-        // Top toolbar
-        let stream_label = if self.streaming {
+        let menu_spec = build_console_menus(
+            &self.catalog,
+            &self.recent_logs,
+            &ConsoleMenuState {
+                has_selection: selected_entry.is_some(),
+                has_filtered: filtered_len > 0,
+                filter_active: self.filter.is_active(),
+                show_sidebar: self.show_sidebar,
+                show_inspector: self.show_inspector,
+                streaming: self.streaming,
+                can_stream,
+                can_jump_live: filtered_len > 0,
+                printing: self.printing,
+            },
+        );
+        self.menu_bar.menus = menu_spec.menus;
+        let item_cmds = menu_spec.item_cmds;
+        let sub_cmds = menu_spec.sub_cmds;
+        let menu_open = self.menu_bar.open_menu.is_some();
+
+        let ent_toggle = cx.entity().clone();
+        let ent_hover = cx.entity().clone();
+        let ent_sub = cx.entity().clone();
+        let ent_sel = cx.entity().clone();
+        let ent_subsel = cx.entity().clone();
+        let menu_bar_el = renku_menu_bar_with_submenus(
+            &self.theme,
+            &self.menu_bar,
+            self.open_submenu,
+            move |idx, _ev, _win, cx| {
+                ent_toggle.update(cx, |this, cx| {
+                    this.menu_bar.toggle(idx);
+                    this.open_submenu = None;
+                    cx.notify();
+                });
+            },
+            move |idx, _win, cx| {
+                ent_hover.update(cx, |this, cx| {
+                    if this.menu_bar.open_menu != Some(idx) {
+                        this.menu_bar.hover_switch(idx);
+                        this.open_submenu = None;
+                        cx.notify();
+                    }
+                });
+            },
+            move |sub_idx, _win, cx| {
+                ent_sub.update(cx, |this, cx| {
+                    if this.open_submenu != sub_idx {
+                        this.open_submenu = sub_idx;
+                        cx.notify();
+                    }
+                });
+            },
+            move |m_idx, i_idx, _ev, win, cx| {
+                let cmd = item_cmds
+                    .get(m_idx)
+                    .and_then(|v| v.get(i_idx))
+                    .and_then(|c| c.clone());
+                ent_sel.update(cx, |this, cx| {
+                    if let Some(c) = cmd {
+                        this.dispatch_cmd(c, win, cx);
+                    } else {
+                        this.menu_bar.close();
+                        this.open_submenu = None;
+                        cx.notify();
+                    }
+                });
+            },
+            move |m_idx, i_idx, s_idx, _ev, win, cx| {
+                let cmd = sub_cmds
+                    .get(m_idx)
+                    .and_then(|v| v.get(i_idx))
+                    .and_then(|v| v.get(s_idx))
+                    .and_then(|c| c.clone());
+                ent_subsel.update(cx, |this, cx| {
+                    if let Some(c) = cmd {
+                        this.dispatch_cmd(c, win, cx);
+                    } else {
+                        this.menu_bar.close();
+                        this.open_submenu = None;
+                        cx.notify();
+                    }
+                });
+            },
+        );
+
+        let inspector_w = if self.show_sidebar {
+            (vp_w - sidebar_w).max(320.0)
+        } else {
+            vp_w
+        };
+        let filter_bar = self.render_filter_bar(pal, s, filter_bar_h, counts, can_stream, cx);
+        let sidebar_el = self
+            .show_sidebar
+            .then(|| self.render_sidebar(pal, s, sidebar_w, body_h, &top_teams, cx));
+        let table_el = self.render_log_table(
+            pal,
+            s,
+            table_header_h,
+            table_view_h,
+            row_h,
+            visible_rows,
+            can_stream,
+            cx,
+        );
+        let inspector_el = self.show_inspector.then(|| {
+            self.render_inspector(pal, s, inspector_w, inspector_h, selected_entry.as_ref(), cx)
+        });
+        let status_bar =
+            self.render_status_bar(pal, s, status_bar_h, filtered_len, total_len, mem_kib);
+
+        let ent_bd = cx.entity().clone();
+        let backdrop = renku_menu_bar_backdrop(&self.theme, menu_open, move |_ev, _win, cx| {
+            ent_bd.update(cx, |this, cx| {
+                this.menu_bar.close();
+                this.open_submenu = None;
+                cx.notify();
+            });
+        });
+
+        let dialog_overlay = self.render_save_filter_dialog(pal, s, cx);
+
+        div()
+            .size_full()
+            .relative()
+            .track_focus(&self.focus_handle)
+            .bg(rgb(pal.bg))
+            .text_color(rgb(pal.text))
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(menu_bar_el)
+            .child(filter_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .overflow_hidden()
+                    .children(sidebar_el)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(table_el)
+                            .children(inspector_el),
+                    ),
+            )
+            .child(status_bar)
+            .children(backdrop)
+            .children(dialog_overlay)
+    }
+}
+
+impl ConsoleView {
+    fn render_filter_bar(
+        &self,
+        pal: ConsolePalette,
+        s: f32,
+        bar_h: f32,
+        counts: renku_console::model::SeverityCounts,
+        can_stream: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_live = can_stream && self.streaming;
+        let stream_label = if is_live {
             self.catalog.tr("Streaming")
         } else {
             self.catalog.tr("Paused")
         };
+        let search_w = (264.0 * s).round();
+        let ctrl_h = (28.0 * s).round();
 
-        let toolbar = div()
+        div()
             .w_full()
-            .h(px(46.0))
-            .px(px(12.0))
+            .h(px(bar_h))
+            .px(px((10.0 * s).round()))
             .bg(rgb(pal.toolbar_bg))
             .border_b_1()
             .border_color(rgb(pal.border))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px((8.0 * s).round()))
             .child(
                 div()
+                    .id("btn-stream")
+                    .h(px(ctrl_h))
+                    .px(px((10.0 * s).round()))
+                    .rounded(px((6.0 * s).round()))
+                    .when(can_stream, |d| d.cursor_pointer())
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    // Streaming toggle with animated emerald status dot
+                    .gap(px((6.0 * s).round()))
+                    .text_xs()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_streaming(cx);
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .id("btn-stream")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_xs()
-                            .text_color(rgb(pal.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.streaming = !this.streaming;
-                                if this.streaming && this.tail_rx.is_none() && !this.demo_mode
-                                    && matches!(
-                                        this.source,
-                                        LogSource::LiveSyslog | LogSource::KernelBoot
-                                    )
-                                {
-                                    let syslog = PathBuf::from("/var/log/syslog");
-                                    if syslog.is_file() {
-                                        let mut reader = TailReader::new(syslog);
-                                        let _ = reader.read_new_entries("/var/log/syslog");
-                                        this.start_tail_worker(reader, "/var/log/syslog".into());
-                                    }
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .animated("stream-dot", Motion::ease_out(ms(220)))
-                                    .bg(if self.streaming { 0x2EE57B } else { 0x8E95A0 }),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(if self.streaming { 0xFFFFFF } else { pal.text }))
-                                    .child(stream_label.to_string()),
-                            )
-                            .animated("stream-btn", Motion::snappy())
-                            .bg(if self.streaming { 0x1D5C3A } else { pal.surface }),
+                            .w(px((8.0 * s).round()))
+                            .h(px((8.0 * s).round()))
+                            .rounded_full()
+                            .bg(rgb(if is_live { 0x2EE57B } else { 0x8E95A0 })),
                     )
                     .child(
                         div()
-                            .id("btn-clear")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.surface))
-                            .border_1()
-                            .border_color(rgb(pal.border))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(pal.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.buffer.clear();
-                                this.filtered_indices.clear();
-                                this.selected_entry_id = None;
-                                cx.notify();
+                            .text_color(rgb(if is_live {
+                                0xFFFFFF
+                            } else if can_stream {
+                                pal.text
+                            } else {
+                                pal.muted
                             }))
-                            .child(self.catalog.tr("Clear").to_string()),
+                            .child(stream_label.to_string()),
                     )
-                    .child(
-                        div()
-                            .id("btn-export")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.surface))
-                            .border_1()
-                            .border_color(rgb(pal.border))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(pal.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.handle_export(cx);
-                                cx.notify();
-                            }))
-                            .child(self.catalog.tr("Export…").to_string()),
-                    ),
+                    .animated("stream-btn", Motion::snappy())
+                    .bg(if is_live { 0x1D5C3A } else { pal.surface }),
             )
-            // Segmented severity chips with live tabular counts
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(self.severity_chip(None, "All", counts.total(), pal, cx))
+                    .gap(px((4.0 * s).round()))
+                    .child(self.severity_chip(None, self.catalog.tr("All"), counts.total(), pal, s, cx))
                     .child(self.severity_chip(
                         Some(Severity::Info),
-                        "Info",
+                        self.catalog.tr("Info"),
                         counts.info,
                         pal,
+                        s,
                         cx,
                     ))
                     .child(self.severity_chip(
                         Some(Severity::Warning),
-                        "Warning",
+                        self.catalog.tr("Warning"),
                         counts.warning,
                         pal,
+                        s,
                         cx,
                     ))
                     .child(self.severity_chip(
                         Some(Severity::Error),
-                        "Error",
+                        self.catalog.tr("Error"),
                         counts.error,
                         pal,
+                        s,
                         cx,
                     ))
                     .child(self.severity_chip(
                         Some(Severity::Fault),
-                        "Fault",
+                        self.catalog.tr("Fault"),
                         counts.fault,
                         pal,
+                        s,
                         cx,
                     )),
             )
-            // Search input + regex toggle
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px((4.0 * s).round()))
+                    .flex_shrink_0()
                     .child(
                         div()
                             .id("search-box")
-                            .w(px(210.0))
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
+                            .w(px(search_w))
+                            .h(px(ctrl_h))
+                            .px(px((8.0 * s).round()))
+                            .rounded(px((6.0 * s).round()))
                             .bg(rgb(pal.input_bg))
                             .border_1()
-                            .border_color(rgb(if self.search_focused {
+                            .border_color(rgb(if self.regex_error.is_some() {
+                                0xDC3545
+                            } else if self.search_focused {
                                 pal.accent
                             } else {
                                 pal.border
@@ -706,36 +1471,49 @@ impl Render for ConsoleView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px((4.0 * s).round()))
+                            .overflow_hidden()
                             .cursor_text()
                             .text_xs()
-                            .text_color(rgb(if self.filter.query.is_empty() {
-                                pal.muted
-                            } else {
-                                pal.text
-                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.search_focused = true;
                                 cx.notify();
                             }))
-                            .child(if self.filter.query.is_empty() {
-                                if self.search_focused {
-                                    "|".to_string()
-                                } else {
-                                    self.catalog.tr("Filter logs (Ctrl+F)…").to_string()
-                                }
-                            } else if self.search_focused {
-                                format!("{}|", self.filter.query)
-                            } else {
-                                self.filter.query.clone()
-                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(if self.filter.query.is_empty() {
+                                        pal.muted
+                                    } else {
+                                        pal.text
+                                    }))
+                                    .child(if self.filter.query.is_empty() {
+                                        if self.search_focused {
+                                            "|".to_string()
+                                        } else {
+                                            self.catalog
+                                                .tr("Filter logs (Alt+F, -exclude)…")
+                                                .to_string()
+                                        }
+                                    } else if self.search_focused {
+                                        format!("{}|", self.filter.query)
+                                    } else {
+                                        self.filter.query.clone()
+                                    }),
+                            )
                             .children((!self.filter.query.is_empty()).then(|| {
                                 div()
                                     .id("btn-clear-search")
-                                    .px(px(4.0))
+                                    .px(px((4.0 * s).round()))
+                                    .flex_shrink_0()
                                     .cursor_pointer()
                                     .text_color(rgb(pal.muted))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.filter.query.clear();
+                                        this.active_saved_filter = None;
                                         this.rebuild_filtered();
                                         cx.notify();
                                     }))
@@ -745,11 +1523,12 @@ impl Render for ConsoleView {
                     .child(
                         div()
                             .id("btn-regex")
-                            .px(px(8.0))
-                            .h(px(28.0))
-                            .rounded(px(6.0))
+                            .px(px((8.0 * s).round()))
+                            .h(px(ctrl_h))
+                            .rounded(px((6.0 * s).round()))
                             .flex()
                             .items_center()
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .text_xs()
                             .border_1()
@@ -761,10 +1540,11 @@ impl Render for ConsoleView {
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.filter.use_regex = !this.filter.use_regex;
+                                this.active_saved_filter = None;
                                 this.rebuild_filtered();
                                 cx.notify();
                             }))
-                            .child("Regex")
+                            .child(self.catalog.tr("Regex").to_string())
                             .animated("regex-toggle", Motion::snappy())
                             .bg(if self.filter.use_regex {
                                 pal.accent
@@ -772,429 +1552,766 @@ impl Render for ConsoleView {
                                 pal.surface
                             }),
                     ),
-            );
+            )
+    }
 
-        // Left Sidebar: Sources, Teams & Services, Saved Filters
-        let sidebar = div()
-            .w(px(SIDEBAR_WIDTH))
+    fn severity_chip(
+        &self,
+        target: Option<Severity>,
+        label: &str,
+        count: usize,
+        pal: ConsolePalette,
+        s: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let active = match target {
+            None => self.filter.severities.is_all(),
+            Some(sev) => !self.filter.severities.is_all() && self.filter.severities.contains(sev),
+        };
+        let bg_color = if active {
+            target.map(Severity::color_rgb).unwrap_or(pal.accent)
+        } else {
+            pal.surface
+        };
+        let fg_color = if active { 0xFFFFFF } else { pal.text };
+        let key_id = target.map(Severity::as_str).unwrap_or("all");
+
+        div()
+            .id(SharedString::from(format!("sev-{key_id}")))
+            .h(px((28.0 * s).round()))
+            .px(px((8.0 * s).round()))
+            .rounded(px((6.0 * s).round()))
+            .cursor_pointer()
+            .border_1()
+            .border_color(rgb(if active { bg_color } else { pal.border }))
+            .flex()
+            .items_center()
+            .gap(px((5.0 * s).round()))
+            .text_xs()
+            .text_color(rgb(fg_color))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                match target {
+                    None => this.filter.severities = SeverityMask::ALL,
+                    Some(sev) => this.filter.severities.toggle_chip(sev),
+                }
+                this.active_saved_filter = None;
+                this.rebuild_filtered();
+                cx.notify();
+            }))
+            .child(label.to_string())
+            .child(
+                div()
+                    .px(px((5.0 * s).round()))
+                    .rounded(px((4.0 * s).round()))
+                    .bg(rgba(if active { 0xFFFFFF33 } else { 0x80808022 }))
+                    .child(count.to_string()),
+            )
+            .animated(SharedString::from(format!("sev-anim-{key_id}")), Motion::snappy())
+            .bg(bg_color)
+    }
+
+    fn render_sidebar(
+        &mut self,
+        pal: ConsolePalette,
+        s: f32,
+        sidebar_w: f32,
+        body_h: f32,
+        top_teams: &[(String, usize)],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let item_h = (28.0 * s).round();
+        #[derive(Clone)]
+        enum SideRow {
+            Heading(String),
+            SaveHeading(String),
+            CoreSource(&'static str, String, LogSource, Option<usize>),
+            Discovered(usize, String, PathBuf),
+            Team(usize, String, usize),
+            Saved(usize, SavedFilter),
+        }
+
+        let mut rows = vec![
+            SideRow::Heading(self.catalog.tr("SOURCES").to_string()),
+            SideRow::CoreSource(
+                "src-syslog",
+                self.catalog.tr("Live System Log").to_string(),
+                LogSource::LiveSyslog,
+                None,
+            ),
+            SideRow::CoreSource(
+                "src-kernel",
+                self.catalog.tr("Kernel & Boot Log").to_string(),
+                LogSource::KernelBoot,
+                None,
+            ),
+            SideRow::CoreSource(
+                "src-crashes",
+                self.catalog.tr("Crash Reports").to_string(),
+                LogSource::CrashReports,
+                (self.crash_count > 0).then_some(self.crash_count),
+            ),
+            SideRow::CoreSource(
+                "src-old",
+                self.catalog.tr("Previous Syslog").to_string(),
+                LogSource::OldSyslog,
+                None,
+            ),
+        ];
+
+        if !self.discovered_logs.is_empty() {
+            rows.push(SideRow::Heading(
+                self.catalog.tr("SYSTEM & APP LOGS").to_string(),
+            ));
+            for (i, d) in self.discovered_logs.iter().enumerate() {
+                rows.push(SideRow::Discovered(i, d.label.clone(), d.path.clone()));
+            }
+        }
+
+        if !top_teams.is_empty() {
+            rows.push(SideRow::Heading(
+                self.catalog.tr("TEAMS & SERVICES").to_string(),
+            ));
+            for (i, (team, cnt)) in top_teams.iter().enumerate() {
+                rows.push(SideRow::Team(i, team.clone(), *cnt));
+            }
+        }
+
+        rows.push(SideRow::SaveHeading(
+            self.catalog.tr("SAVED FILTERS").to_string(),
+        ));
+        for (i, sf) in self.saved_filters.iter().enumerate() {
+            rows.push(SideRow::Saved(i, sf.clone()));
+        }
+
+        let inner_h = (body_h - (16.0 * s).round()).max(item_h * 4.0);
+        let vis = ((inner_h / item_h).floor() as usize).max(1);
+        self.sidebar_scroll.update_bounds(rows.len(), vis);
+        let start = self.sidebar_scroll.offset;
+        let end = (start + vis + 1).min(rows.len());
+
+        let mut list_col = div()
+            .flex_1()
+            .min_w(px(0.0))
             .h_full()
-            .bg(rgb(pal.sidebar_bg))
-            .border_r_1()
-            .border_color(rgb(pal.border))
-            .p(px(10.0))
+            .p(px((8.0 * s).round()))
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
+            .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _win, cx| {
+                let dy = scroll_delta_lines(&ev.delta);
+                if dy != 0 {
+                    this.sidebar_scroll.scroll_by(dy);
+                    cx.notify();
+                }
+            }));
+
+        for row in &rows[start..end] {
+            match row {
+                SideRow::Heading(title) => {
+                    list_col = list_col.child(
                         div()
-                            .px(px(6.0))
+                            .h(px(item_h))
+                            .px(px((6.0 * s).round()))
+                            .pt(px((6.0 * s).round()))
+                            .flex()
+                            .items_center()
                             .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(pal.muted))
-                            .child(self.catalog.tr("SOURCES").to_string()),
-                    )
-                    .child(self.source_row(
-                        "src-syslog",
-                        self.catalog.tr("Live System Log").to_string(),
-                        LogSource::LiveSyslog,
-                        None,
-                        pal,
-                        cx,
-                    ))
-                    .child(self.source_row(
-                        "src-kernel",
-                        self.catalog.tr("Kernel & Boot Log").to_string(),
-                        LogSource::KernelBoot,
-                        None,
-                        pal,
-                        cx,
-                    ))
-                    .child(self.source_row(
-                        "src-crashes",
-                        self.catalog.tr("Crash Reports").to_string(),
-                        LogSource::CrashReports,
-                        (self.crash_count > 0).then_some(self.crash_count),
-                        pal,
-                        cx,
-                    ))
-                    .child(self.source_row(
-                        "src-old",
-                        self.catalog.tr("Old Syslog").to_string(),
-                        LogSource::OldSyslog,
-                        None,
-                        pal,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(title.clone()),
+                    );
+                }
+                SideRow::SaveHeading(title) => {
+                    list_col = list_col.child(
                         div()
-                            .px(px(6.0))
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.catalog.tr("TEAMS & SERVICES").to_string()),
-                    )
-                    .children(top_teams.into_iter().enumerate().map(|(i, (team, cnt))| {
-                        let active = self.filter.team.as_deref() == Some(team.as_str());
-                        let team_clone = team.clone();
-                        div()
-                            .id(SharedString::from(format!("team-{i}")))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
+                            .h(px(item_h))
+                            .px(px((6.0 * s).round()))
+                            .pt(px((6.0 * s).round()))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_xs()
-                            .bg(rgb(if active { pal.accent } else { pal.sidebar_bg }))
-                            .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.filter.team.as_deref() == Some(team_clone.as_str()) {
-                                    this.filter.team = None;
-                                } else {
-                                    this.filter.team = Some(team_clone.clone());
-                                }
-                                this.rebuild_filtered();
-                                cx.notify();
-                            }))
-                            .child(team)
+                            .gap(px((4.0 * s).round()))
                             .child(
                                 div()
-                                    .text_color(rgb(if active { 0xE6F0FF } else { pal.muted }))
-                                    .child(cnt.to_string()),
-                            )
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(pal.muted))
-                                    .child(self.catalog.tr("SAVED FILTERS").to_string()),
+                                    .child(title.clone()),
                             )
                             .child(
                                 div()
                                     .id("btn-save-filter")
-                                    .px(px(5.0))
-                                    .rounded(px(4.0))
+                                    .px(px((6.0 * s).round()))
+                                    .py(px((2.0 * s).round()))
+                                    .rounded(px((4.0 * s).round()))
+                                    .flex_shrink_0()
                                     .cursor_pointer()
                                     .text_xs()
                                     .text_color(rgb(pal.accent))
+                                    .hover(move |st| st.bg(rgb(pal.surface_hover)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_current_filter();
+                                        this.open_save_filter_dialog();
                                         cx.notify();
                                     }))
-                                    .child("+ Save"),
+                                    .child(format!("+ {}", self.catalog.tr("Save"))),
                             ),
-                    )
-                    .children(self.saved_filters.clone().into_iter().enumerate().map(|(i, sf)| {
+                    );
+                }
+                SideRow::CoreSource(id, label, target, badge) => {
+                    let active = self.source == *target;
+                    let target_clone = target.clone();
+                    list_col = list_col.child(
                         div()
-                            .id(SharedString::from(format!("sf-{i}")))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
+                            .id(*id)
+                            .h(px(item_h))
+                            .px(px((8.0 * s).round()))
+                            .rounded(px((6.0 * s).round()))
                             .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px((6.0 * s).round()))
                             .text_xs()
-                            .text_color(rgb(pal.text))
-                            .hover(move |s| s.bg(rgb(pal.surface_hover)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.filter.query = sf.query.clone();
-                                this.filter.use_regex = sf.use_regex;
-                                this.filter.team = sf.team.clone();
-                                this.filter.kernel_only =
-                                    matches!(this.source, LogSource::KernelBoot);
-                                this.filter.severity = None;
-                                this.filter.min_severity = None;
-                                match sf.severity.as_deref() {
-                                    Some("info") => this.filter.severity = Some(Severity::Info),
-                                    Some("warning") => {
-                                        this.filter.severity = Some(Severity::Warning)
-                                    }
-                                    Some("error") => this.filter.severity = Some(Severity::Error),
-                                    Some("fault") => this.filter.severity = Some(Severity::Fault),
-                                    Some("error+") => {
-                                        this.filter.min_severity = Some(Severity::Error)
-                                    }
-                                    _ => {}
+                            .bg(rgb(if active { pal.accent } else { pal.sidebar_bg }))
+                            .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+                            .hover(move |st| {
+                                if active {
+                                    st
+                                } else {
+                                    st.bg(rgb(pal.surface_hover))
                                 }
-                                this.rebuild_filtered();
-                                cx.notify();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_source_async(target_clone.clone(), false, cx);
                             }))
-                            .child(sf.name)
-                    })),
-            );
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label.clone()),
+                            )
+                            .children(badge.map(|n| {
+                                div()
+                                    .px(px((6.0 * s).round()))
+                                    .py(px((1.0 * s).round()))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(0xDC3545))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(n.to_string())
+                            })),
+                    );
+                }
+                SideRow::Discovered(i, label, path) => {
+                    let target = LogSource::CustomFile(path.clone());
+                    let active = self.source == target;
+                    list_col = list_col.child(
+                        div()
+                            .id(SharedString::from(format!("disc-{i}")))
+                            .h(px(item_h))
+                            .px(px((8.0 * s).round()))
+                            .rounded(px((6.0 * s).round()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .bg(rgb(if active { pal.accent } else { pal.sidebar_bg }))
+                            .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+                            .hover(move |st| {
+                                if active {
+                                    st
+                                } else {
+                                    st.bg(rgb(pal.surface_hover))
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_source_async(target.clone(), false, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label.clone()),
+                            ),
+                    );
+                }
+                SideRow::Team(i, team, cnt) => {
+                    let included = self
+                        .filter
+                        .team
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(team));
+                    let excluded = self.filter.is_team_excluded(team);
+                    let team_inc = team.clone();
+                    let team_exc = team.clone();
+                    let row_bg = if included {
+                        pal.accent
+                    } else if excluded {
+                        pal.danger_bg
+                    } else {
+                        pal.sidebar_bg
+                    };
+                    let row_fg = if included {
+                        0xFFFFFF
+                    } else if excluded {
+                        pal.danger_fg
+                    } else {
+                        pal.text
+                    };
 
-        // Main virtualized log table
+                    list_col = list_col.child(
+                        div()
+                            .id(SharedString::from(format!("team-{i}")))
+                            .h(px(item_h))
+                            .px(px((8.0 * s).round()))
+                            .rounded(px((5.0 * s).round()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px((4.0 * s).round()))
+                            .text_xs()
+                            .bg(rgb(row_bg))
+                            .text_color(rgb(row_fg))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("team-inc-{i}")))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .cursor_pointer()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this
+                                            .filter
+                                            .team
+                                            .as_deref()
+                                            .is_some_and(|t| t.eq_ignore_ascii_case(&team_inc))
+                                        {
+                                            this.filter.team = None;
+                                        } else {
+                                            this.filter
+                                                .excluded_teams
+                                                .remove(&team_inc.to_ascii_lowercase());
+                                            this.filter.team = Some(team_inc.clone());
+                                        }
+                                        this.active_saved_filter = None;
+                                        this.rebuild_filtered();
+                                        cx.notify();
+                                    }))
+                                    .child(if excluded {
+                                        format!("- {team}")
+                                    } else {
+                                        team.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px((4.0 * s).round()))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(if included {
+                                                0xE6F0FF
+                                            } else {
+                                                pal.muted
+                                            }))
+                                            .child(cnt.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("team-exc-{i}")))
+                                            .px(px((5.0 * s).round()))
+                                            .rounded(px((4.0 * s).round()))
+                                            .cursor_pointer()
+                                            .text_color(rgb(if included {
+                                                0xE6F0FF
+                                            } else if excluded {
+                                                pal.danger_fg
+                                            } else {
+                                                pal.muted
+                                            }))
+                                            .hover(move |st| st.bg(rgb(pal.surface_hover)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter.toggle_exclude_team(&team_exc);
+                                                this.active_saved_filter = None;
+                                                this.rebuild_filtered();
+                                                cx.notify();
+                                            }))
+                                            .child(if excluded { "+" } else { "-" }),
+                                    ),
+                            ),
+                    );
+                }
+                SideRow::Saved(i, sf) => {
+                    let idx = *i;
+                    let active = self.active_saved_filter == Some(idx);
+                    let display_name = if sf.built_in {
+                        self.catalog.tr(&sf.name).to_string()
+                    } else {
+                        sf.name.clone()
+                    };
+                    let can_delete = !sf.built_in;
+                    list_col = list_col.child(
+                        div()
+                            .id(SharedString::from(format!("sf-{idx}")))
+                            .h(px(item_h))
+                            .px(px((8.0 * s).round()))
+                            .rounded(px((5.0 * s).round()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px((4.0 * s).round()))
+                            .text_xs()
+                            .bg(rgb(if active { pal.accent } else { pal.sidebar_bg }))
+                            .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+                            .hover(move |st| {
+                                if active {
+                                    st
+                                } else {
+                                    st.bg(rgb(pal.surface_hover))
+                                }
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("sf-apply-{idx}")))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .cursor_pointer()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_saved_filter(idx);
+                                        cx.notify();
+                                    }))
+                                    .child(display_name),
+                            )
+                            .children(can_delete.then(|| {
+                                div()
+                                    .id(SharedString::from(format!("sf-del-{idx}")))
+                                    .px(px((4.0 * s).round()))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .text_color(rgb(if active { 0xE6F0FF } else { pal.muted }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_saved_filter(idx, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("×")
+                            })),
+                    );
+                }
+            }
+        }
+
+        let sb = self.sidebar_scroll.is_scrollable().then(|| {
+            let m = self.theme.metrics();
+            let arrows = if self.theme.double_arrows { 4.0 } else { 2.0 };
+            let track_h = (body_h - arrows * m.scrollbar_breadth).max(m.min_knob_size);
+            let (_, _, travel) = self.sidebar_scroll.thumb_geometry(
+                track_h,
+                self.theme.proportional_scrollbar,
+                m.min_knob_size,
+            );
+            let ent_s = cx.entity().clone();
+            let ent_p = cx.entity().clone();
+            renku_vertical_scrollbar(
+                &self.theme,
+                &self.sidebar_scroll,
+                body_h,
+                move |delta, _win, cx| {
+                    ent_s.update(cx, |this, cx| {
+                        this.sidebar_scroll.scroll_by(delta);
+                        cx.notify();
+                    });
+                },
+                move |delta, _win, cx| {
+                    ent_p.update(cx, |this, cx| {
+                        this.sidebar_scroll.scroll_by(delta);
+                        cx.notify();
+                    });
+                },
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                    this.sidebar_scroll.begin_drag(f32::from(ev.position.y));
+                    this.active_drag = Some((DragTarget::Sidebar, travel));
+                    cx.notify();
+                }),
+            )
+        });
+
+        div()
+            .w(px(sidebar_w))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(pal.sidebar_bg))
+            .border_r_1()
+            .border_color(rgb(pal.border))
+            .flex()
+            .overflow_hidden()
+            .child(list_col)
+            .children(sb)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_log_table(
+        &self,
+        pal: ConsolePalette,
+        s: f32,
+        header_h: f32,
+        view_h: f32,
+        row_h: f32,
+        visible_rows: usize,
+        can_stream: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let col_level = (64.0 * s).round();
+        let col_time = (78.0 * s).round();
+        let col_team = (178.0 * s).round();
+        let col_gap = (10.0 * s).round();
+        let pad_x = (10.0 * s).round();
+
         let table_header = div()
             .w_full()
-            .h(px(28.0))
-            .px(px(10.0))
+            .h(px(header_h))
+            .px(px(pad_x))
             .bg(rgb(pal.toolbar_bg))
             .border_b_1()
             .border_color(rgb(pal.border))
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(col_gap))
             .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(pal.muted))
-            .child(div().w(px(62.0)).child("LEVEL"))
-            .child(div().w(px(74.0)).child("TIME"))
-            .child(div().w(px(150.0)).child("TEAM"))
-            .child(div().flex_1().child("MESSAGE"));
+            .child(
+                div()
+                    .w(px(col_level))
+                    .flex_shrink_0()
+                    .child(self.catalog.tr("LEVEL").to_string()),
+            )
+            .child(
+                div()
+                    .w(px(col_time))
+                    .flex_shrink_0()
+                    .child(self.catalog.tr("TIME").to_string()),
+            )
+            .child(
+                div()
+                    .w(px(col_team))
+                    .flex_shrink_0()
+                    .child(self.catalog.tr("TEAM").to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.catalog.tr("MESSAGE").to_string()),
+            );
 
-        let list_view = uniform_list(
-            "log-table",
-            filtered_len,
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let mut items = Vec::with_capacity(range.len());
-                for row_idx in range {
-                    let Some(&buf_idx) = this.filtered_indices.get(row_idx) else {
-                        continue;
-                    };
-                    let Some(entry) = this.buffer.get(buf_idx) else {
-                        continue;
-                    };
-                    let selected = this.selected_entry_id == Some(entry.id);
-                    let row_bg = if selected {
-                        pal.row_sel
-                    } else if row_idx % 2 == 1 {
-                        pal.row_alt
-                    } else {
-                        pal.bg
-                    };
-                    let entry_id = entry.id;
-                    let sev_color = entry.severity.color_rgb();
-                    let sev_label = entry.severity.short_label();
-                    let ts = entry.timestamp.clone();
-                    let team = match entry.pid {
-                        Some(p) => format!("{}[{}]", entry.team, p),
-                        None => entry.team.clone(),
-                    };
-                    let msg = entry.message.clone();
+        let start = self.table_scroll.offset;
+        let end = (start + visible_rows + 1).min(self.filtered_indices.len());
 
-                    items.push(
+        let mut rows_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _win, cx| {
+                let dy = scroll_delta_lines(&ev.delta);
+                if dy != 0 {
+                    this.table_scroll.scroll_by(dy);
+                    this.auto_scroll = this.table_scroll.offset >= this.table_scroll.max_offset();
+                    cx.notify();
+                }
+            }));
+
+        if self.loading {
+            rows_col = rows_col.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.catalog.tr("Loading logs…").to_string()),
+            );
+        } else if self.filtered_indices.is_empty() {
+            rows_col = rows_col.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.catalog.tr("No matching log entries").to_string()),
+            );
+        } else {
+            for row_idx in start..end {
+                let Some(&buf_idx) = self.filtered_indices.get(row_idx) else {
+                    continue;
+                };
+                let Some(entry) = self.buffer.get(buf_idx) else {
+                    continue;
+                };
+                let entry_id = entry.id;
+                let selected = self.selected_entry_id == Some(entry_id);
+
+                if entry.is_marker {
+                    rows_col = rows_col.child(
                         div()
                             .id(SharedString::from(format!("row-{entry_id}")))
                             .w_full()
-                            .h(px(ROW_HEIGHT))
-                            .px(px(10.0))
-                            .bg(rgb(row_bg))
+                            .h(px(row_h))
+                            .px(px(pad_x))
+                            .bg(rgb(if selected { pal.row_sel } else { pal.toolbar_bg }))
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .text_xs()
+                            .gap(px((8.0 * s).round()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_entry_id = Some(entry_id);
                                 this.auto_scroll = false;
+                                this.inspector_scroll.offset = 0;
                                 cx.notify();
                             }))
+                            .child(div().flex_1().h(px(1.0)).bg(rgb(pal.accent)))
                             .child(
                                 div()
-                                    .w(px(62.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgb(sev_color))
-                                            .text_color(rgb(0xFFFFFF))
-                                            .child(sev_label),
-                                    ),
+                                    .px(px((8.0 * s).round()))
+                                    .py(px((2.0 * s).round()))
+                                    .rounded(px((4.0 * s).round()))
+                                    .bg(rgb(pal.accent))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .text_xs()
+                                    .child(format!("{}  •  {}", entry.message, entry.timestamp)),
                             )
-                            .child(div().w(px(74.0)).text_color(rgb(pal.muted)).child(ts))
-                            .child(
-                                div()
-                                    .w(px(150.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(pal.text))
-                                    .child(team),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(pal.text))
-                                    .child(msg),
-                            ),
+                            .child(div().flex_1().h(px(1.0)).bg(rgb(pal.accent))),
                     );
+                    continue;
                 }
-                items
-            }),
-        )
-        .flex_1()
-        .track_scroll(&self.scroll_handle);
 
-        // Detail / Stack-Trace Inspector with animated appear transition
-        let detail_pane = if let Some(entry) = selected_entry {
-            let sev_color = entry.severity.color_rgb();
-            let pid_str = entry
-                .pid
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "—".to_string());
-            let mut inspector = div()
-                .w_full()
-                .h(px(176.0))
-                .bg(rgb(pal.surface))
-                .border_t_1()
-                .border_color(rgb(pal.border))
-                .p(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
+                let row_bg = if selected {
+                    pal.row_sel
+                } else if row_idx % 2 == 1 {
+                    pal.row_alt
+                } else {
+                    pal.bg
+                };
+                let sev_color = entry.severity.color_rgb();
+                let sev_label = entry.severity.short_label();
+                let ts = entry.timestamp.clone();
+                let team = match entry.pid {
+                    Some(p) => format!("{}[{p}]", entry.team),
+                    None => entry.team.clone(),
+                };
+                let msg = entry.message.clone();
+
+                rows_col = rows_col.child(
                     div()
+                        .id(SharedString::from(format!("row-{entry_id}")))
+                        .w_full()
+                        .h(px(row_h))
+                        .px(px(pad_x))
+                        .bg(rgb(row_bg))
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap(px(col_gap))
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_entry_id = Some(entry_id);
+                            this.auto_scroll = false;
+                            this.inspector_scroll.offset = 0;
+                            cx.notify();
+                        }))
                         .child(
                             div()
+                                .w(px(col_level))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .text_xs()
                                 .child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
+                                        .px(px((6.0 * s).round()))
+                                        .py(px((2.0 * s).round()))
+                                        .rounded(px((4.0 * s).round()))
                                         .bg(rgb(sev_color))
                                         .text_color(rgb(0xFFFFFF))
-                                        .child(entry.severity.label()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(pal.text))
-                                        .child(format!("{} (PID {pid_str})", entry.team)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(pal.muted))
-                                        .child(format!("{}  •  {}", entry.timestamp, entry.source_label)),
+                                        .child(sev_label),
                                 ),
                         )
                         .child(
                             div()
-                                .id("btn-copy-entry")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(pal.toolbar_bg))
-                                .border_1()
-                                .border_color(rgb(pal.border))
-                                .cursor_pointer()
-                                .text_xs()
+                                .w(px(col_time))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(rgb(pal.muted))
+                                .child(ts),
+                        )
+                        .child(
+                            div()
+                                .w(px(col_team))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_color(rgb(pal.text))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(e) = this.selected_entry() {
-                                        let payload = if e.crash_frames.is_empty() {
-                                            e.raw_line.clone()
-                                        } else {
-                                            format!("{}\n{}", e.message, e.crash_frames.join("\n"))
-                                        };
-                                        cx.write_to_clipboard(ClipboardItem::new_string(payload));
-                                        this.set_toast("Copied entry to clipboard");
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(if entry.crash_frames.is_empty() {
-                                    "Copy Entry"
-                                } else {
-                                    "Copy Stack"
-                                }),
+                                .child(team),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(rgb(pal.text))
+                                .child(msg),
                         ),
-                )
-                .child(
-                    div()
-                        .p(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(pal.input_bg))
-                        .border_1()
-                        .border_color(rgb(pal.border))
-                        .text_xs()
-                        .text_color(rgb(pal.text))
-                        .child(entry.message.clone()),
-                );
-
-            if !entry.crash_frames.is_empty() {
-                inspector = inspector.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .text_xs()
-                        .text_color(rgb(pal.muted))
-                        .children(entry.crash_frames.iter().take(4).cloned()),
                 );
             }
-            inspector
-                .animated("detail-pane", Motion::ease_out(ms(160)))
-                .transition(true, Transition::opacity_from(0.5))
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .h(px(64.0))
-                .bg(rgb(pal.surface))
-                .border_t_1()
-                .border_color(rgb(pal.border))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(rgb(pal.muted))
-                .child("Select a log entry to inspect details")
-                .into_any_element()
-        };
+        }
 
-        // Animated floating Jump to Live pill when auto_scroll is paused
-        let jump_pill = (!self.auto_scroll && self.streaming).then(|| {
+        let jump_pill = (can_stream
+            && self.streaming
+            && !self.auto_scroll
+            && !self.filtered_indices.is_empty())
+        .then(|| {
             div()
                 .id("btn-jump-live")
                 .absolute()
-                .bottom(px(14.0))
-                .right(px(18.0))
-                .px(px(12.0))
-                .py(px(6.0))
+                .bottom(px((12.0 * s).round()))
+                .right(px((26.0 * s).round()))
+                .px(px((12.0 * s).round()))
+                .py(px((6.0 * s).round()))
                 .rounded_full()
                 .bg(rgb(pal.accent))
                 .text_color(rgb(0xFFFFFF))
                 .text_xs()
+                .flex()
+                .items_center()
+                .gap(px((6.0 * s).round()))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.auto_scroll = true;
-                    if !this.filtered_indices.is_empty() {
-                        this.scroll_handle.scroll_to_item(
-                            this.filtered_indices.len().saturating_sub(1),
-                            gpui::ScrollStrategy::Bottom,
-                        );
-                    }
+                    this.jump_to_live_end();
                     cx.notify();
                 }))
-                .child("↓ Jump to Live")
+                .child(renku_arrow(ArrowDirection::Down, 0xFFFFFF))
+                .child(self.catalog.tr("Jump to Live").to_string())
                 .animated("jump-live-pill", Motion::snappy())
                 .transition(
                     true,
@@ -1203,161 +2320,865 @@ impl Render for ConsoleView {
                 )
         });
 
-        // Bottom status bar
-        let toast_text = self
+        let sb = {
+            let m = self.theme.metrics();
+            let arrows = if self.theme.double_arrows { 4.0 } else { 2.0 };
+            let track_h = (view_h - arrows * m.scrollbar_breadth).max(m.min_knob_size);
+            let (_, _, travel) = self.table_scroll.thumb_geometry(
+                track_h,
+                self.theme.proportional_scrollbar,
+                m.min_knob_size,
+            );
+            let ent_s = cx.entity().clone();
+            let ent_p = cx.entity().clone();
+            renku_vertical_scrollbar(
+                &self.theme,
+                &self.table_scroll,
+                view_h,
+                move |delta, _win, cx| {
+                    ent_s.update(cx, |this, cx| {
+                        this.table_scroll.scroll_by(delta);
+                        this.auto_scroll =
+                            this.table_scroll.offset >= this.table_scroll.max_offset();
+                        cx.notify();
+                    });
+                },
+                move |delta, _win, cx| {
+                    ent_p.update(cx, |this, cx| {
+                        this.table_scroll.scroll_by(delta);
+                        this.auto_scroll =
+                            this.table_scroll.offset >= this.table_scroll.max_offset();
+                        cx.notify();
+                    });
+                },
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                    this.table_scroll.begin_drag(f32::from(ev.position.y));
+                    this.active_drag = Some((DragTarget::Table, travel));
+                    cx.notify();
+                }),
+            )
+        };
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(table_header)
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .relative()
+                    .flex()
+                    .overflow_hidden()
+                    .child(rows_col)
+                    .child(sb)
+                    .children(jump_pill),
+            )
+    }
+
+    fn render_inspector(
+        &mut self,
+        pal: ConsolePalette,
+        s: f32,
+        inspector_w: f32,
+        inspector_h: f32,
+        selected: Option<&LogEntry>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let Some(entry) = selected else {
+            return div()
+                .w_full()
+                .h(px(inspector_h))
+                .flex_shrink_0()
+                .bg(rgb(pal.surface))
+                .border_t_1()
+                .border_color(rgb(pal.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(pal.muted))
+                .child(
+                    self.catalog
+                        .tr("Select a log entry to inspect details")
+                        .to_string(),
+                )
+                .into_any_element();
+        };
+
+        let sev_color = if entry.is_marker {
+            pal.accent
+        } else {
+            entry.severity.color_rgb()
+        };
+        let sev_label = if entry.is_marker {
+            self.catalog.tr("Marker").to_string()
+        } else {
+            self.catalog.tr(entry.severity.label()).to_string()
+        };
+        let pid_str = entry
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "—".to_string());
+
+        // Dynamic wrap column count from live inspector width & font scale
+        let char_w = (7.2 * s).max(7.0);
+        let wrap_cols = (((inspector_w - (64.0 * s)) / char_w).floor() as usize).clamp(48, 220);
+
+        let mut detail_lines: Vec<(String, bool)> = Vec::new();
+        match self.inspector_mode {
+            InspectorMode::Formatted => {
+                for line in wrap_inspector_text(&entry.message, wrap_cols) {
+                    detail_lines.push((line, false));
+                }
+                if !entry.crash_frames.is_empty() {
+                    detail_lines.push((
+                        format!(
+                            "— {} ({}) —",
+                            self.catalog.tr("Stack Trace"),
+                            entry.crash_frames.len()
+                        ),
+                        true,
+                    ));
+                    for frame in &entry.crash_frames {
+                        for chunk in wrap_inspector_text(frame, wrap_cols) {
+                            detail_lines.push((chunk, true));
+                        }
+                    }
+                }
+            }
+            InspectorMode::Raw => {
+                for raw_l in entry.raw_line.lines() {
+                    for chunk in wrap_inspector_text(raw_l, wrap_cols) {
+                        detail_lines.push((chunk, false));
+                    }
+                }
+            }
+        }
+
+        let header_h = (34.0 * s).round();
+        let line_h = (20.0 * s).round();
+        // Exact subtraction: outer py (12*s) + gap (6*s) + header (34*s) + inner py (16*s) = 68*s
+        let inner_box_h = (inspector_h - header_h - (18.0 * s).round()).max(line_h * 2.0);
+        let text_area_h = (inner_box_h - (16.0 * s).round()).max(line_h);
+        let vis_lines = ((text_area_h / line_h).floor() as usize).max(1);
+        self.inspector_scroll
+            .update_bounds(detail_lines.len(), vis_lines);
+        let start = self.inspector_scroll.offset;
+        let end = (start + vis_lines + 1).min(detail_lines.len());
+
+        let is_formatted = self.inspector_mode == InspectorMode::Formatted;
+        let copy_label = if entry.crash_frames.is_empty() {
+            self.catalog.tr("Copy Entry")
+        } else {
+            self.catalog.tr("Copy Stack")
+        };
+
+        let header = div()
+            .w_full()
+            .h(px(header_h))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px((8.0 * s).round()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px((8.0 * s).round()))
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_xs()
+                    .child(
+                        div()
+                            .px(px((6.0 * s).round()))
+                            .py(px((2.0 * s).round()))
+                            .rounded(px((4.0 * s).round()))
+                            .flex_shrink_0()
+                            .bg(rgb(sev_color))
+                            .text_color(rgb(0xFFFFFF))
+                            .child(sev_label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(pal.text))
+                            .child(if entry.is_marker {
+                                entry.message.clone()
+                            } else {
+                                format!("{} (PID {pid_str})", entry.team)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(rgb(pal.muted))
+                            .child(format!("{}  •  {}", entry.timestamp, entry.source_label)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px((6.0 * s).round()))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("btn-insp-fmt")
+                            .px(px((8.0 * s).round()))
+                            .py(px((3.0 * s).round()))
+                            .rounded(px((5.0 * s).round()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(if is_formatted {
+                                pal.accent
+                            } else {
+                                pal.toolbar_bg
+                            }))
+                            .text_color(rgb(if is_formatted { 0xFFFFFF } else { pal.text }))
+                            .border_1()
+                            .border_color(rgb(if is_formatted {
+                                pal.accent
+                            } else {
+                                pal.border
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector_mode = InspectorMode::Formatted;
+                                this.inspector_scroll.offset = 0;
+                                cx.notify();
+                            }))
+                            .child(self.catalog.tr("Formatted").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("btn-insp-raw")
+                            .px(px((8.0 * s).round()))
+                            .py(px((3.0 * s).round()))
+                            .rounded(px((5.0 * s).round()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(if !is_formatted {
+                                pal.accent
+                            } else {
+                                pal.toolbar_bg
+                            }))
+                            .text_color(rgb(if !is_formatted { 0xFFFFFF } else { pal.text }))
+                            .border_1()
+                            .border_color(rgb(if !is_formatted {
+                                pal.accent
+                            } else {
+                                pal.border
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector_mode = InspectorMode::Raw;
+                                this.inspector_scroll.offset = 0;
+                                cx.notify();
+                            }))
+                            .child(self.catalog.tr("Raw").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("btn-copy-entry")
+                            .px(px((8.0 * s).round()))
+                            .py(px((3.0 * s).round()))
+                            .rounded(px((5.0 * s).round()))
+                            .bg(rgb(pal.toolbar_bg))
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(pal.text))
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                this.dispatch_cmd(ConsoleCmd::CopyEntry, win, cx);
+                            }))
+                            .child(copy_label.to_string()),
+                    ),
+            );
+
+        let mut lines_box = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .p(px((8.0 * s).round()))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _win, cx| {
+                let dy = scroll_delta_lines(&ev.delta);
+                if dy != 0 {
+                    this.inspector_scroll.scroll_by(dy);
+                    cx.notify();
+                }
+            }));
+
+        for (text, muted) in &detail_lines[start..end] {
+            lines_box = lines_box.child(
+                div()
+                    .h(px(line_h))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(if *muted { pal.muted } else { pal.text }))
+                    .child(text.clone()),
+            );
+        }
+
+        let sb = self.inspector_scroll.is_scrollable().then(|| {
+            let m = self.theme.metrics();
+            let arrows = if self.theme.double_arrows { 4.0 } else { 2.0 };
+            let track_h = (inner_box_h - arrows * m.scrollbar_breadth).max(m.min_knob_size);
+            let (_, _, travel) = self.inspector_scroll.thumb_geometry(
+                track_h,
+                self.theme.proportional_scrollbar,
+                m.min_knob_size,
+            );
+            let ent_s = cx.entity().clone();
+            let ent_p = cx.entity().clone();
+            renku_vertical_scrollbar(
+                &self.theme,
+                &self.inspector_scroll,
+                inner_box_h,
+                move |delta, _win, cx| {
+                    ent_s.update(cx, |this, cx| {
+                        this.inspector_scroll.scroll_by(delta);
+                        cx.notify();
+                    });
+                },
+                move |delta, _win, cx| {
+                    ent_p.update(cx, |this, cx| {
+                        this.inspector_scroll.scroll_by(delta);
+                        cx.notify();
+                    });
+                },
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                    this.inspector_scroll.begin_drag(f32::from(ev.position.y));
+                    this.active_drag = Some((DragTarget::Inspector, travel));
+                    cx.notify();
+                }),
+            )
+        });
+
+        div()
+            .w_full()
+            .h(px(inspector_h))
+            .flex_shrink_0()
+            .bg(rgb(pal.surface))
+            .border_t_1()
+            .border_color(rgb(pal.border))
+            .px(px((12.0 * s).round()))
+            .py(px((6.0 * s).round()))
+            .flex()
+            .flex_col()
+            .gap(px((6.0 * s).round()))
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .rounded(px((6.0 * s).round()))
+                    .bg(rgb(pal.input_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .overflow_hidden()
+                    .child(lines_box)
+                    .children(sb),
+            )
+            .into_any_element()
+    }
+
+    fn render_status_bar(
+        &self,
+        pal: ConsolePalette,
+        s: f32,
+        bar_h: f32,
+        filtered_len: usize,
+        total_len: usize,
+        mem_kib: usize,
+    ) -> impl IntoElement + use<> {
+        let is_err = self.regex_error.is_some();
+        let left_text = self
             .regex_error
             .as_ref()
-            .map(|e| format!("Invalid regex: {e}"))
-            .or_else(|| self.status_toast.as_ref().map(|(s, _)| s.clone()))
-            .unwrap_or_else(|| {
-                self.source
-                    .default_path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "System Log".into())
-            });
+            .map(|e| format!("{}: {e}", self.catalog.tr("Invalid regex")))
+            .or_else(|| self.status_toast.as_ref().map(|(msg, _)| msg.clone()))
+            .unwrap_or_else(|| self.resolved_source_path.clone());
 
-        let status_bar = div()
+        let right_text = format!(
+            "{} {filtered_len} {} {total_len} {}  •  {mem_kib} KiB {}",
+            self.catalog.tr("Showing"),
+            self.catalog.tr("of"),
+            self.catalog.tr("entries"),
+            self.catalog.tr("buffer"),
+        );
+
+        div()
             .w_full()
-            .h(px(26.0))
-            .px(px(12.0))
+            .h(px(bar_h))
+            .flex_shrink_0()
+            .px(px((12.0 * s).round()))
             .bg(rgb(pal.toolbar_bg))
             .border_t_1()
             .border_color(rgb(pal.border))
             .flex()
             .items_center()
             .justify_between()
+            .gap(px((12.0 * s).round()))
+            .overflow_hidden()
             .text_xs()
-            .text_color(rgb(pal.muted))
-            .child(toast_text)
-            .child(format!(
-                "Showing {filtered_len} of {total_len} entries  •  {mem_kib} KiB buffer"
-            ));
-
-        div()
-            .size_full()
-            .track_focus(&self.focus_handle)
-            .bg(rgb(pal.bg))
-            .text_color(rgb(pal.text))
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(toolbar)
             .child(
                 div()
                     .flex_1()
-                    .w_full()
-                    .flex()
+                    .min_w(px(0.0))
                     .overflow_hidden()
-                    .child(sidebar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(table_header)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .relative()
-                                    .flex()
-                                    .flex_col()
-                                    .overflow_hidden()
-                                    .child(list_view)
-                                    .children(jump_pill),
-                            )
-                            .child(detail_pane),
-                    ),
+                    .whitespace_nowrap()
+                    .text_color(rgb(if is_err { pal.danger_fg } else { pal.muted }))
+                    .child(left_text),
             )
-            .child(status_bar)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(rgb(pal.muted))
+                    .child(right_text),
+            )
+    }
+
+    fn render_save_filter_dialog(
+        &self,
+        pal: ConsolePalette,
+        s: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let dlg = self.save_dialog.as_ref()?;
+        let spec = DialogSpec::new(self.catalog.tr("Save Filter Preset"))
+            .subtitle(self.catalog.tr("Enter a name for this filter preset"))
+            .error(dlg.error.clone())
+            .width(360.0)
+            .action(DialogAction::standard(self.catalog.tr("Cancel")))
+            .action(DialogAction::default_action(self.catalog.tr("Save")));
+
+        let display_val = if dlg.name.is_empty() {
+            self.catalog.tr("Filter name…").to_string()
+        } else {
+            format!("{}|", dlg.name)
+        };
+        let body = div()
+            .w_full()
+            .h(px((32.0 * s).round()))
+            .px(px((10.0 * s).round()))
+            .rounded(px((6.0 * s).round()))
+            .bg(rgb(pal.input_bg))
+            .border_1()
+            .border_color(rgb(pal.accent))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_xs()
+            .text_color(rgb(if dlg.name.is_empty() {
+                pal.muted
+            } else {
+                pal.text
+            }))
+            .child(display_val);
+
+        let ent_dlg = cx.entity().clone();
+        Some(renku_dialog_modal_animated(
+            "save-filter-dialog",
+            &self.theme,
+            &spec,
+            body,
+            move |action_idx, _ev, _win, cx| {
+                ent_dlg.update(cx, |this, cx| {
+                    if action_idx == 1 {
+                        this.confirm_save_filter_dialog(cx);
+                    } else {
+                        this.save_dialog = None;
+                    }
+                    cx.notify();
+                });
+            },
+        ))
     }
 }
 
-impl ConsoleView {
-    fn severity_chip(
-        &self,
-        target: Option<Severity>,
-        label: &'static str,
-        count: usize,
-        pal: ConsolePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.filter.severity == target;
-        let bg_color = if active {
-            target.map(Severity::color_rgb).unwrap_or(pal.accent)
-        } else {
-            pal.surface
-        };
-        let fg_color = if active { 0xFFFFFF } else { pal.text };
-        div()
-            .id(SharedString::from(format!("sev-{label}")))
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .border_1()
-            .border_color(rgb(if active { bg_color } else { pal.border }))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .text_xs()
-            .text_color(rgb(fg_color))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.filter.severity = target;
-                this.filter.min_severity = None;
-                this.rebuild_filtered();
-                cx.notify();
-            }))
-            .child(label)
-            .child(
-                div()
-                    .px(px(4.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(if active { 0xFFFFFF33 } else { 0x80808022 }))
-                    .child(count.to_string()),
-            )
-            .animated(SharedString::from(format!("sev-anim-{label}")), Motion::snappy())
-            .bg(bg_color)
+fn load_source_blocking(
+    source: &LogSource,
+    demo_mode: bool,
+    can_tail: bool,
+) -> LoadedSourcePayload {
+    let home = user_home_dir("/boot/home");
+    let crash_dirs = vec![
+        PathBuf::from("/var/log/debug_reports"),
+        home.join("Desktop"),
+    ];
+    let discovered = discover_log_files(Path::new("/var/log"), &home.join("config/cache"));
+
+    let mut entries = Vec::new();
+    let mut tail_reader = None;
+    let mut loaded_custom_path = None;
+    let mut error = None;
+    let resolved_path;
+    let mut crash_count;
+
+    match source {
+        LogSource::CrashReports => {
+            resolved_path = "/var/log/debug_reports".to_string();
+            let crashes = load_crash_reports(&crash_dirs);
+            crash_count = crashes.len();
+            entries = crashes;
+            if entries.is_empty() && demo_mode {
+                entries = demo_entries()
+                    .into_iter()
+                    .filter(|e| !e.crash_frames.is_empty())
+                    .collect();
+                crash_count = crash_count.max(entries.len());
+            }
+        }
+        LogSource::LiveSyslog | LogSource::KernelBoot => {
+            crash_count = count_crash_reports(&crash_dirs);
+            let syslog = PathBuf::from("/var/log/syslog");
+            resolved_path = "/var/log/syslog".to_string();
+            if !demo_mode && is_regular_file_nofollow(&syslog) {
+                let mut reader = TailReader::new(syslog);
+                match reader.read_initial_entries("/var/log/syslog") {
+                    Ok(loaded) => {
+                        entries = loaded;
+                        if can_tail {
+                            tail_reader = Some((reader, "/var/log/syslog".to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                    }
+                }
+            } else {
+                entries = demo_entries();
+                crash_count = crash_count.max(1);
+            }
+        }
+        LogSource::OldSyslog => {
+            crash_count = count_crash_reports(&crash_dirs);
+            let prev = resolve_previous_syslog_path(Path::new("/var/log"));
+            let label = sanitize_log_text(&prev.display().to_string());
+            resolved_path = label.clone();
+            if is_regular_file_nofollow(&prev) {
+                let mut reader = TailReader::new(prev);
+                match reader.read_initial_entries(&label) {
+                    Ok(loaded) => entries = loaded,
+                    Err(e) => error = Some(e),
+                }
+            } else if demo_mode {
+                entries = demo_entries();
+            }
+        }
+        LogSource::CustomFile(path) => {
+            crash_count = count_crash_reports(&crash_dirs);
+            resolved_path = sanitize_log_text(&path.display().to_string());
+            if is_report_path(path) {
+                match load_single_crash_report(path) {
+                    Ok(report_entry) => {
+                        entries.push(report_entry);
+                        loaded_custom_path = Some(path.clone());
+                    }
+                    Err(e) => error = Some(e),
+                }
+            } else {
+                let label = sanitize_log_text(
+                    &path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string()),
+                );
+                let mut reader = TailReader::new(path.clone());
+                match reader.read_initial_entries(&label) {
+                    Ok(loaded) => {
+                        entries = loaded;
+                        loaded_custom_path = Some(path.clone());
+                        if can_tail {
+                            tail_reader = Some((reader, label));
+                        }
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+        }
     }
 
-    fn source_row(
-        &self,
-        id: &'static str,
-        label: String,
-        target: LogSource,
-        badge: Option<usize>,
-        pal: ConsolePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.source == target;
-        div()
-            .id(id)
-            .px(px(8.0))
-            .py(px(5.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_xs()
-            .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.load_source(target.clone(), false);
-                cx.notify();
-            }))
-            .child(label)
-            .children(badge.map(|n| {
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(rgb(0xDC3545))
-                    .text_color(rgb(0xFFFFFF))
-                    .child(n.to_string())
-            }))
-            .animated(SharedString::from(format!("anim-{id}")), Motion::snappy())
-            .bg(if active { pal.accent } else { pal.sidebar_bg })
+    LoadedSourcePayload {
+        entries,
+        crash_count,
+        discovered,
+        resolved_path,
+        loaded_custom_path,
+        tail_reader,
+        error,
+    }
+}
+
+fn default_saved_filters_path() -> Option<PathBuf> {
+    #[cfg(target_os = "haiku")]
+    {
+        Some(
+            user_home_dir("/boot/home")
+                .join("config")
+                .join("settings")
+                .join("RenkuConsole")
+                .join("saved_filters.json"),
+        )
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let home = std::env::var("HOME").ok()?;
+        if home.is_empty() || !Path::new(&home).is_absolute() {
+            return None;
+        }
+        Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("renku-console")
+                .join("saved_filters.json"),
+        )
+    }
+}
+
+fn scroll_delta_lines(delta: &ScrollDelta) -> isize {
+    match delta {
+        ScrollDelta::Lines(pt) => {
+            let y = -pt.y;
+            if !y.is_finite() {
+                return 0;
+            }
+            let clamped = y.clamp(-100.0, 100.0);
+            if clamped > 0.0 {
+                (clamped.ceil() as isize).max(1).saturating_mul(3)
+            } else if clamped < 0.0 {
+                (clamped.floor() as isize).min(-1).saturating_mul(3)
+            } else {
+                0
+            }
+        }
+        ScrollDelta::Pixels(pt) => {
+            let y = -f32::from(pt.y);
+            if !y.is_finite() {
+                return 0;
+            }
+            if y > 2.0 {
+                3
+            } else if y < -2.0 {
+                -3
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Word-wrap text cleanly at whitespace boundaries for the Detail Inspector.
+fn wrap_inspector_text(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(16);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        if chars.len() - idx <= max_chars {
+            out.push(chars[idx..].iter().collect());
+            break;
+        }
+        let limit = idx + max_chars;
+        // Look backwards for a space within the last third of the line to avoid mid-word splits
+        let min_break = idx + (max_chars / 2);
+        let split_at = (min_break..limit)
+            .rev()
+            .find(|&pos| chars[pos].is_whitespace());
+        if let Some(pos) = split_at {
+            out.push(chars[idx..pos].iter().collect());
+            idx = pos + 1;
+        } else {
+            out.push(chars[idx..limit].iter().collect());
+            idx = limit;
+        }
+    }
+    out
+}
+
+/// Format current local `HH:MM:SS` matching Haiku `/var/log/syslog` timestamps,
+/// falling back to UTC if `/bin/date` is unavailable.
+fn current_local_hms() -> String {
+    if let Ok(out) = std::process::Command::new("/bin/date")
+        .arg("+%H:%M:%S")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.len() == 8 && s.as_bytes()[2] == b':' && s.as_bytes()[5] == b':' {
+            return s;
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn sanitize_dialog_title(title: &str) -> String {
+    let cleaned = sanitize_log_text(title);
+    let trimmed = cleaned.trim().trim_start_matches('-').trim();
+    if trimmed.is_empty() {
+        "Console".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn validate_filepanel_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(is_unsafe_display_char)
+    {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    Some(p.to_path_buf())
+}
+
+fn run_haiku_filepanel_open(title: &str) -> Option<PathBuf> {
+    let bin = Path::new("/boot/system/bin/filepanel");
+    if !is_regular_file_nofollow(bin) {
+        return None;
+    }
+    let safe_title = sanitize_dialog_title(title);
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("-l")
+        .arg("-1")
+        .arg("-k")
+        .arg("f")
+        .arg("-t")
+        .arg(&safe_title)
+        .arg("-d")
+        .arg("/var/log")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::Read;
+        let _ = stdout.take(4096).read_to_end(&mut buf);
+    }
+    if !child.wait().ok().is_some_and(|s| s.success()) {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    validate_filepanel_path(&line)
+}
+
+fn run_haiku_filepanel_save(title: &str, default_name: &str) -> Result<Option<PathBuf>, String> {
+    let bin = Path::new("/boot/system/bin/filepanel");
+    if !is_regular_file_nofollow(bin) {
+        return Err("Haiku filepanel is unavailable".to_string());
+    }
+    let safe_title = sanitize_dialog_title(title);
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("-s")
+        .arg("-t")
+        .arg(&safe_title)
+        .arg("-n")
+        .arg(default_name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let desktop = user_home_dir("/boot/home").join("Desktop");
+    if desktop.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
+        cmd.arg("-d").arg(&desktop);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch filepanel: {e}"))?;
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::Read;
+        let _ = stdout.take(4096).read_to_end(&mut buf);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("filepanel wait failed: {e}"))?;
+    if !status.success() {
+        // Exit code 1 is user Cancel in Haiku filepanel
+        return Ok(None);
+    }
+    let line = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    Ok(validate_filepanel_path(&line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::point;
+
+    #[test]
+    fn scroll_delta_handles_non_finite_and_extreme_values_without_overflow() {
+        assert_eq!(scroll_delta_lines(&ScrollDelta::Lines(point(0.0, f32::NAN))), 0);
+        assert_eq!(
+            scroll_delta_lines(&ScrollDelta::Lines(point(0.0, f32::INFINITY))),
+            0
+        );
+        assert_eq!(
+            scroll_delta_lines(&ScrollDelta::Lines(point(0.0, -1e20))),
+            300
+        );
+        assert_eq!(
+            scroll_delta_lines(&ScrollDelta::Lines(point(0.0, 1e20))),
+            -300
+        );
+        assert_eq!(
+            scroll_delta_lines(&ScrollDelta::Pixels(point(px(0.0), px(f32::NAN)))),
+            0
+        );
+    }
+
+    #[test]
+    fn wrap_inspector_text_prefers_word_boundaries() {
+        let lines = wrap_inspector_text("alpha beta gamma delta epsilon", 16);
+        assert_eq!(lines, vec!["alpha beta", "gamma delta", "epsilon"]);
+    }
+
+    #[test]
+    fn filepanel_path_and_title_validation_reject_traversal_and_flags() {
+        assert_eq!(sanitize_dialog_title("---Export…\0"), "Export…");
+        assert!(validate_filepanel_path("/var/log/syslog").is_some());
+        assert!(validate_filepanel_path("relative.log").is_none());
+        assert!(validate_filepanel_path("/var/../etc/passwd").is_none());
+        assert!(validate_filepanel_path("/var/log/\u{202E}bad.log").is_none());
     }
 }

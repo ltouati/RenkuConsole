@@ -1,13 +1,84 @@
 1	fr	application/x-vnd.RenkuOS-Console	0
+File	Console		Fichier
+Edit	Console		Édition
+View	Console		Affichage
+Action	Console		Action
+Open…	Console		Ouvrir…
+Open Recent	Console		Récemment ouverts
+No Recent Files	Console		Aucun fichier récent
+Clear Recent	Console		Effacer l’historique
+Export as Plain Text…	Console		Exporter en texte…
+Export as JSONL…	Console		Exporter en JSONL…
+Page Setup…	Console		Mise en page…
+Print…	Console		Imprimer…
+Quit	Console		Quitter
+Copy Entry	Console		Copier l’entrée
+Copy Raw Line	Console		Copier la ligne brute
+Copy All Filtered	Console		Copier tout (filtré)
+Copy Stack	Console		Copier la pile
+Find…	Console		Rechercher…
+Clear Filters	Console		Effacer les filtres
+Show Sidebar	Console		Afficher la barre latérale
+Show Inspector	Console		Afficher l’inspecteur
+Jump to Live	Console		Aller au direct
 Streaming	Console		En direct
 Paused	Console		En pause
-Clear	Console		Effacer
-Export…	Console		Exporter…
-Filter logs (Ctrl+F)…	Console		Filtrer les journaux (Ctrl+F)…
+Pause Streaming	Console		Mettre en pause
+Resume Streaming	Console		Reprendre le direct
+Insert Marker	Console		Insérer un marqueur
+Clear Buffer	Console		Vider le tampon
+Reload Source	Console		Recharger la source
+All	Console		Tout
+Info	Console		Info
+Warning	Console		Avert.
+Error	Console		Erreur
+Fault	Console		Défaut
+Filter logs (Alt+F, -exclude)…	Console		Filtrer (Alt+F, -exclure)…
+Regex	Console		Regex
+Save	Console		Enreg.
+Cancel	Console		Annuler
 SOURCES	Console		SOURCES
 Live System Log	Console		Journal système
 Kernel & Boot Log	Console		Noyau et démarrage
 Crash Reports	Console		Rapports de plantage
-Old Syslog	Console		Ancien journal
-TEAMS & SERVICES	Console		ÉQUIPES ET SERVICES
+Previous Syslog	Console		Journal précédent
+SYSTEM & APP LOGS	Console		JOURNAUX SYSTÈME ET APPS
+TEAMS & SERVICES	Console		PROCESSUS ET SERVICES
 SAVED FILTERS	Console		FILTRES ENREGISTRÉS
+Errors & Faults	Console		Erreurs et défauts
+Kernel Warnings	Console		Avertissements noyau
+Network & Wi-Fi	Console		Réseau et Wi-Fi
+LEVEL	Console		NIVEAU
+TIME	Console		HEURE
+TEAM	Console		PROCESSUS
+MESSAGE	Console		MESSAGE
+Loading logs…	Console		Chargement des journaux…
+No matching log entries	Console		Aucune entrée correspondante
+Select a log entry to inspect details	Console		Sélectionnez une entrée pour afficher les détails
+Formatted	Console		Formaté
+Raw	Console		Brut
+Stack Trace	Console		Pile d’appels
+Marker	Console		Marqueur
+Save Filter Preset	Console		Enregistrer le filtre
+Enter a name for this filter preset	Console		Entrez un nom pour ce filtre
+Filter name…	Console		Nom du filtre…
+Name cannot be empty	Console		Le nom ne peut pas être vide
+Showing	Console		Affichage de
+of	Console		sur
+entries	Console		entrées
+buffer	Console		tampon
+Copied entry to clipboard	Console		Entrée copiée dans le presse-papiers
+Copied raw line to clipboard	Console		Ligne brute copiée
+Copied filtered entries to clipboard	Console		Entrées filtrées copiées
+Saved filter preset	Console		Filtre enregistré
+Inserted marker	Console		Marqueur inséré
+Invalid regex	Console		Regex invalide
+Page Setup updated	Console		Mise en page enregistrée
+Printed	Console		Imprimé
+pages	Console		pages
+Print failed	Console		Échec de l’impression
+Exported	Console		Exporté
+Export failed	Console		Échec de l’exportation
+Open Log File	Console		Ouvrir un journal
+Save filter failed	Console		Échec de l’enregistrement du filtre
+Failed to open log	Console		Impossible d’ouvrir le journal

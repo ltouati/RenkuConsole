@@ -1,13 +1,84 @@
 1	ja	application/x-vnd.RenkuOS-Console	0
-Streaming	Console		ストリーミング中
+File	Console		ファイル
+Edit	Console		編集
+View	Console		表示
+Action	Console		操作
+Open…	Console		開く…
+Open Recent	Console		最近開いたファイル
+No Recent Files	Console		最近のファイルはありません
+Clear Recent	Console		履歴を消去
+Export as Plain Text…	Console		テキストで書き出し…
+Export as JSONL…	Console		JSONLで書き出し…
+Page Setup…	Console		ページ設定…
+Print…	Console		印刷…
+Quit	Console		終了
+Copy Entry	Console		項目をコピー
+Copy Raw Line	Console		生テキストをコピー
+Copy All Filtered	Console		絞り込み結果を全てコピー
+Copy Stack	Console		スタックをコピー
+Find…	Console		検索…
+Clear Filters	Console		フィルタを解除
+Show Sidebar	Console		サイドバーを表示
+Show Inspector	Console		インスペクタを表示
+Jump to Live	Console		最新へ移動
+Streaming	Console		受信中
 Paused	Console		一時停止
-Clear	Console		消去
-Export…	Console		書き出し…
-Filter logs (Ctrl+F)…	Console		ログを検索 (Ctrl+F)…
+Pause Streaming	Console		受信を一時停止
+Resume Streaming	Console		受信を再開
+Insert Marker	Console		マーカーを挿入
+Clear Buffer	Console		バッファを消去
+Reload Source	Console		再読み込み
+All	Console		すべて
+Info	Console		情報
+Warning	Console		警告
+Error	Console		エラー
+Fault	Console		障害
+Filter logs (Alt+F, -exclude)…	Console		ログを絞込 (Alt+F, -除外)…
+Regex	Console		正規表現
+Save	Console		保存
+Cancel	Console		キャンセル
 SOURCES	Console		ソース
 Live System Log	Console		システムログ
 Kernel & Boot Log	Console		カーネル・起動ログ
 Crash Reports	Console		クラッシュレポート
-Old Syslog	Console		旧システムログ
-TEAMS & SERVICES	Console		チームとサービス
+Previous Syslog	Console		前回のシステムログ
+SYSTEM & APP LOGS	Console		システム・アプリログ
+TEAMS & SERVICES	Console		プロセス・サービス
 SAVED FILTERS	Console		保存済みフィルタ
+Errors & Faults	Console		エラーと障害
+Kernel Warnings	Console		カーネル警告
+Network & Wi-Fi	Console		ネットワーク・Wi-Fi
+LEVEL	Console		レベル
+TIME	Console		時刻
+TEAM	Console		プロセス
+MESSAGE	Console		メッセージ
+Loading logs…	Console		ログを読み込み中…
+No matching log entries	Console		一致するログ項目がありません
+Select a log entry to inspect details	Console		ログ項目を選択すると詳細を表示します
+Formatted	Console		整形表示
+Raw	Console		生テキスト
+Stack Trace	Console		スタックトレース
+Marker	Console		マーカー
+Save Filter Preset	Console		フィルタを保存
+Enter a name for this filter preset	Console		フィルタの名前を入力してください
+Filter name…	Console		フィルタ名…
+Name cannot be empty	Console		名前を入力してください
+Showing	Console		表示中
+of	Console		/
+entries	Console		件
+buffer	Console		バッファ
+Copied entry to clipboard	Console		クリップボードにコピーしました
+Copied raw line to clipboard	Console		生テキストをコピーしました
+Copied filtered entries to clipboard	Console		絞り込み結果をコピーしました
+Saved filter preset	Console		フィルタを保存しました
+Inserted marker	Console		マーカーを挿入しました
+Invalid regex	Console		正規表現が無効です
+Page Setup updated	Console		ページ設定を更新しました
+Printed	Console		印刷完了
+pages	Console		ページ
+Print failed	Console		印刷に失敗しました
+Exported	Console		書き出しました
+Export failed	Console		書き出しに失敗しました
+Open Log File	Console		ログファイルを開く
+Save filter failed	Console		フィルタの保存に失敗しました
+Failed to open log	Console		ログを開けませんでした

@@ -51,6 +51,7 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/apps"
 mkdir -p "$STAGE_DIR/bin"
+mkdir -p "$STAGE_DIR/boot/post-install"
 mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Console"
@@ -58,6 +59,29 @@ mkdir -p "$OUT_DIR"
 
 cp "$BINARY" "$STAGE_DIR/apps/Console"
 chmod 0755 "$STAGE_DIR/apps/Console"
+
+# Cross-compile lightweight Haiku MIME registration helper (.report preferred app)
+CROSS_CXX="${CXX_x86_64_unknown_haiku:-$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
+SYSROOT="${HAIKU_SYSROOT:-$HAIKU_BUILD/cross-tools-x86_64/sysroot}"
+if [[ ! -x "$CROSS_CXX" ]]; then
+  echo "Error: Haiku cross-compiler not found at '$CROSS_CXX' (required for register_mime.cpp)" >&2
+  exit 1
+fi
+INC="$SYSROOT/boot/system/develop/headers"
+LIB_FLAGS=("-L$SYSROOT/boot/system/develop/lib")
+[[ -d "$SYSROOT/boot/system/lib" ]] && LIB_FLAGS+=("-L$SYSROOT/boot/system/lib" "-Wl,-rpath-link,$SYSROOT/boot/system/lib")
+[[ -d "/system/develop/lib" ]] && LIB_FLAGS+=("-L/system/develop/lib")
+[[ -d "/system/lib" ]] && LIB_FLAGS+=("-L/system/lib" "-Wl,-rpath-link,/system/lib")
+"$CROSS_CXX" --sysroot="$SYSROOT" -O2 -Wall -Wextra -Werror -fno-exceptions \
+  -I"$INC" -I"$INC/os" -I"$INC/os/app" -I"$INC/os/storage" -I"$INC/os/support" \
+  "$ROOT_DIR/packaging/register_mime.cpp" \
+  "${LIB_FLAGS[@]}" -lbe -lroot \
+  -o "$STAGE_DIR/bin/renku-console-register-mime"
+chmod 0755 "$STAGE_DIR/bin/renku-console-register-mime"
+
+cp "$ROOT_DIR/packaging/renku_console_post_install.sh" \
+  "$STAGE_DIR/boot/post-install/renku_console_post_install.sh"
+chmod 0755 "$STAGE_DIR/boot/post-install/renku_console_post_install.sh"
 
 RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"; [[ -x "$RC_TOOL" ]] || RC_TOOL="$(command -v rc 2>/dev/null || true)"
 XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"; [[ -x "$XRES_TOOL" ]] || XRES_TOOL="$(command -v xres 2>/dev/null || true)"
@@ -91,6 +115,8 @@ PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
   "apps/Console" \
   "bin/renku-console" \
+  "bin/renku-console-register-mime" \
+  "boot/post-install/renku_console_post_install.sh" \
   "data/deskbar/menu/Applications/Console" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-Console/en.catkeys"; do

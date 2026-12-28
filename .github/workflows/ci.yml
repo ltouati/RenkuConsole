@@ -53,6 +53,7 @@ jobs:
           grep -q '^#!\[forbid(unsafe_code)\]' src/main.rs
           grep -q '^#!\[forbid(unsafe_code)\]' src/lib.rs
           bash -n scripts/build-hpkg.sh
+          sh -n packaging/renku_console_post_install.sh
           python3 scripts/embed-rdef.py --self-test
           test -f packaging/PackageInfo.in
           test -f packaging/RenkuConsole.rdef
@@ -69,6 +70,7 @@ jobs:
                   assert line.strip() != "", f"{path}:{lineno}: blank line"
                   parts = line.split("\t")
                   assert len(parts) == 4, f"{path}:{lineno}: expected 4 columns"
+                  assert parts[3].strip() != "", f"{path}:{lineno}: empty translation"
                   assert parts[0] not in seen, f"{path}:{lineno}: duplicate key"
                   seen.add(parts[0])
               keys_by_loc[path.name] = seen
@@ -163,6 +165,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PACKAGE_TOOL: /usr/bin/package
+          HAIKU_SYSROOT: /tools/cross-tools-x86_64/sysroot
+          CXX_x86_64_unknown_haiku: /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++
         run: |
           set -euo pipefail
           mkdir -p /boot && ln -sfn /system /boot/system

@@ -5,6 +5,9 @@
 
 pub mod filter;
 pub mod i18n;
+pub mod menus;
 pub mod model;
 pub mod parser;
+pub mod print_doc;
+pub mod recent;
 pub mod source;

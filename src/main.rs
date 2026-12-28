@@ -9,20 +9,20 @@ use crate::ui::ConsoleView;
 use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_renku::RenkuPlatform;
 use renku_console::i18n::{APP_SIGNATURE, Catalog};
-use renku_console::model::LogSource;
+use renku_console::model::{LogSource, safe_ui_scale};
 use renku_kit::HaikuTheme;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn print_help() {
-    println!("RenkuConsole — Log Viewer & System Console for RenkuOS");
+    println!("Console — Log Viewer & System Console for RenkuOS");
     println!();
-    println!("Usage: renku-console [options]");
+    println!("Usage: renku-console [options] [path]");
     println!("  --source <syslog|kernel|crashes|old>   Initial log source");
-    println!("  --file <path>                          Open a specific log file");
+    println!("  --file <path>                          Open a specific log or .report file");
     println!("  --demo                                 Load realistic sample logs");
     println!("  --dark / --light                       Force Dark or Light theme");
-    println!("  --locale <locale>                      Override locale");
+    println!("  --locale <locale>                      Override locale (en, de, es, fr, ja)");
     println!("  -h, --help                             Show this help message");
 }
 
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
                     initial_source = match val.as_str() {
                         "kernel" => LogSource::KernelBoot,
                         "crashes" => LogSource::CrashReports,
-                        "old" => LogSource::OldSyslog,
+                        "old" | "previous" => LogSource::OldSyslog,
                         _ => LogSource::LiveSyslog,
                     };
                 }
@@ -87,15 +87,20 @@ fn main() -> ExitCode {
             theme.plain_font_size = sys_plain;
             theme.bold_font_size = sys_bold;
         }
-        let ui_scale = (theme.plain_font_size / 12.0).clamp(1.0, 2.0);
-        let bounds = Bounds::centered(
-            None,
-            size(
-                px((1100.0 * ui_scale).round().min(1680.0)),
-                px((700.0 * ui_scale).round().min(1080.0)),
-            ),
-            cx,
-        );
+        let ui_scale = safe_ui_scale(theme.plain_font_size);
+        let (max_w, max_h) = cx
+            .primary_display()
+            .map(|d| {
+                let b = d.bounds();
+                (
+                    (f32::from(b.size.width) - 48.0).max(760.0),
+                    (f32::from(b.size.height) - 96.0).max(520.0),
+                )
+            })
+            .unwrap_or((1000.0, 680.0));
+        let win_w = (1140.0 * ui_scale).round().min(max_w);
+        let win_h = (720.0 * ui_scale).round().min(max_h);
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
