@@ -52,17 +52,19 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 mkdir -p "$STAGE_DIR/apps"
 mkdir -p "$STAGE_DIR/bin"
 mkdir -p "$STAGE_DIR/data/licenses"
+mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Console"
 mkdir -p "$OUT_DIR"
 
-cp "$BINARY" "$STAGE_DIR/apps/RenkuConsole"
-chmod 0755 "$STAGE_DIR/apps/RenkuConsole"
+cp "$BINARY" "$STAGE_DIR/apps/Console"
+chmod 0755 "$STAGE_DIR/apps/Console"
 
-python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/RenkuConsole" "$ROOT_DIR/packaging/RenkuConsole.rdef"
-python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/RenkuConsole" \
+python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/Console" "$ROOT_DIR/packaging/RenkuConsole.rdef"
+python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/Console" \
   "application/x-vnd.RenkuOS-Console" "$ROOT_DIR/packaging/RenkuConsole.rdef"
 
-ln -sf "../apps/RenkuConsole" "$STAGE_DIR/bin/renku-console"
+ln -sf "../apps/Console" "$STAGE_DIR/bin/renku-console"
+ln -sf "../../../../apps/Console" "$STAGE_DIR/data/deskbar/menu/Applications/Console"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/catalogs/*.catkeys \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Console/"
@@ -73,8 +75,9 @@ rm -f "$HPKG_PATH"
 "$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
-  "apps/RenkuConsole" \
+  "apps/Console" \
   "bin/renku-console" \
+  "data/deskbar/menu/Applications/Console" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-Console/en.catkeys"; do
   if ! grep -Fxq "$required" <<<"$PKG_PATHS"; then
