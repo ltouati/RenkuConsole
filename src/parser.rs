@@ -170,7 +170,16 @@ fn extract_emitter(rest: &str) -> (String, Option<u32>, bool, String) {
 
 fn parse_team_and_pid(head: &str) -> (String, Option<u32>) {
     let trimmed = head.trim();
-    if let Some((name_part, bracket_part)) = trimmed.rsplit_once('[') {
+    // Strip Haiku syslog facility prefixes such as `AUTH 'sshd-session'`, `DAEMON 'DHCP'`, `USER 'app_server'`
+    let stripped = [
+        "AUTH ", "AUTHPRIV ", "DAEMON ", "USER ", "MAIL ", "SYSLOG ", "LOCAL0 ", "LOCAL1 ",
+    ]
+    .iter()
+    .find_map(|p| trimmed.strip_prefix(p))
+    .unwrap_or(trimmed)
+    .trim();
+
+    if let Some((name_part, bracket_part)) = stripped.rsplit_once('[') {
         let pid_str = bracket_part.trim_end_matches(']');
         if let Ok(pid) = pid_str.parse::<u32>() {
             let clean_name = name_part.trim().trim_matches('\'').trim_matches('"');
@@ -184,7 +193,7 @@ fn parse_team_and_pid(head: &str) -> (String, Option<u32>) {
             );
         }
     }
-    let clean_name = trimmed.trim_matches('\'').trim_matches('"');
+    let clean_name = stripped.trim_matches('\'').trim_matches('"');
     (
         if clean_name.is_empty() {
             "system".to_string()
@@ -260,6 +269,14 @@ mod tests {
         assert_eq!(e3.team, "net_server");
         assert_eq!(e3.pid, Some(88));
         assert_eq!(e3.severity, Severity::Error);
+
+        let e4 = parse_syslog_line(
+            "2026-12-27 09:16:05 AUTH 'sshd-session'[402]: Accepted publickey",
+            "syslog",
+        )
+        .unwrap();
+        assert_eq!(e4.team, "sshd-session");
+        assert_eq!(e4.pid, Some(402));
     }
 
     #[test]

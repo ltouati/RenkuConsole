@@ -286,26 +286,87 @@ impl ConsoleView {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
-    fn handle_export(&mut self) {
-        let Ok(home) = std::env::var("HOME") else {
-            self.set_toast("Export skipped: HOME is not set");
-            return;
-        };
-        if home.is_empty() {
-            self.set_toast("Export skipped: HOME is empty");
-            return;
-        }
-        let entries: Vec<&LogEntry> = self
+    fn handle_export(&mut self, cx: &mut Context<Self>) {
+        let entries: Vec<LogEntry> = self
             .filtered_indices
             .iter()
-            .filter_map(|&idx| self.buffer.get(idx))
+            .filter_map(|&idx| self.buffer.get(idx).cloned())
             .collect();
-        let export_dir = PathBuf::from(format!("{home}/Desktop"));
-        let target = export_dir.join("renku-console-export.jsonl");
-        match export_entries(&target, &entries, ExportFormat::JsonLines) {
-            Ok(n) => self.set_toast(format!("Exported {n} entries to {}", target.display())),
-            Err(e) => self.set_toast(format!("Export failed: {e}")),
-        }
+        cx.spawn(async move |this, cx| {
+            let chosen = cx
+                .background_executor()
+                .spawn(async move {
+                    let bin = std::path::Path::new("/boot/system/bin/filepanel");
+                    if bin.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        let mut cmd = std::process::Command::new(bin);
+                        cmd.arg("-s")
+                            .arg("-t")
+                            .arg("Export Logs")
+                            .arg("-n")
+                            .arg("console-export.jsonl")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::null());
+                        if let Ok(home) = std::env::var("HOME")
+                            && !home.is_empty()
+                            && !home.starts_with('-')
+                            && std::path::Path::new(&home).is_absolute()
+                        {
+                            let desktop = PathBuf::from(format!("{home}/Desktop"));
+                            if desktop.is_dir() {
+                                cmd.arg("-d").arg(&desktop);
+                            }
+                        }
+                        if let Ok(mut child) = cmd.spawn() {
+                            let mut buf = Vec::new();
+                            if let Some(stdout) = child.stdout.take() {
+                                use std::io::Read;
+                                let _ = stdout.take(4096).read_to_end(&mut buf);
+                            }
+                            let _ = child.wait();
+                            let line = String::from_utf8_lossy(&buf)
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            return if line.is_empty() {
+                                Ok(None)
+                            } else {
+                                Ok(Some(PathBuf::from(line)))
+                            };
+                        }
+                    }
+                    let Ok(home) = std::env::var("HOME") else {
+                        return Err("Export skipped: HOME is not set".to_string());
+                    };
+                    if home.is_empty() {
+                        return Err("Export skipped: HOME is empty".to_string());
+                    }
+                    Ok(Some(PathBuf::from(format!(
+                        "{home}/Desktop/console-export.jsonl"
+                    ))))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match chosen {
+                    Ok(Some(target)) => {
+                        let refs: Vec<&LogEntry> = entries.iter().collect();
+                        match export_entries(&target, &refs, ExportFormat::JsonLines) {
+                            Ok(n) => view.set_toast(format!(
+                                "Exported {n} entries to {}",
+                                target.display()
+                            )),
+                            Err(e) => view.set_toast(format!("Export failed: {e}")),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => view.set_toast(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_current_filter(&mut self) {
@@ -360,6 +421,33 @@ impl ConsoleView {
                 cx.notify();
                 return;
             }
+        }
+        if key == "up" || key == "down" {
+            if !self.filtered_indices.is_empty() {
+                let cur_pos = self
+                    .selected_entry_id
+                    .and_then(|id| {
+                        self.filtered_indices.iter().position(|&buf_idx| {
+                            self.buffer.get(buf_idx).is_some_and(|e| e.id == id)
+                        })
+                    })
+                    .unwrap_or(0);
+                let next_pos = if key == "up" {
+                    cur_pos.saturating_sub(1)
+                } else {
+                    (cur_pos + 1).min(self.filtered_indices.len().saturating_sub(1))
+                };
+                if let Some(&buf_idx) = self.filtered_indices.get(next_pos)
+                    && let Some(entry) = self.buffer.get(buf_idx)
+                {
+                    self.selected_entry_id = Some(entry.id);
+                    self.auto_scroll = false;
+                    self.scroll_handle
+                        .scroll_to_item(next_pos, gpui::ScrollStrategy::Nearest);
+                }
+                cx.notify();
+            }
+            return;
         }
         if self.search_focused {
             if key == "backspace" {
@@ -553,7 +641,7 @@ impl Render for ConsoleView {
                             .text_xs()
                             .text_color(rgb(pal.text))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.handle_export();
+                                this.handle_export(cx);
                                 cx.notify();
                             }))
                             .child(self.catalog.tr("Export…").to_string()),
@@ -617,6 +705,7 @@ impl Render for ConsoleView {
                             }))
                             .flex()
                             .items_center()
+                            .justify_between()
                             .cursor_text()
                             .text_xs()
                             .text_color(rgb(if self.filter.query.is_empty() {
@@ -629,15 +718,34 @@ impl Render for ConsoleView {
                                 cx.notify();
                             }))
                             .child(if self.filter.query.is_empty() {
-                                self.catalog.tr("Filter logs (Ctrl+F)…").to_string()
+                                if self.search_focused {
+                                    "|".to_string()
+                                } else {
+                                    self.catalog.tr("Filter logs (Ctrl+F)…").to_string()
+                                }
+                            } else if self.search_focused {
+                                format!("{}|", self.filter.query)
                             } else {
                                 self.filter.query.clone()
-                            }),
+                            })
+                            .children((!self.filter.query.is_empty()).then(|| {
+                                div()
+                                    .id("btn-clear-search")
+                                    .px(px(4.0))
+                                    .cursor_pointer()
+                                    .text_color(rgb(pal.muted))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filter.query.clear();
+                                        this.rebuild_filtered();
+                                        cx.notify();
+                                    }))
+                                    .child("×")
+                            })),
                     )
                     .child(
                         div()
                             .id("btn-regex")
-                            .px(px(7.0))
+                            .px(px(8.0))
                             .h(px(28.0))
                             .rounded(px(6.0))
                             .flex()
@@ -656,7 +764,7 @@ impl Render for ConsoleView {
                                 this.rebuild_filtered();
                                 cx.notify();
                             }))
-                            .child(".*")
+                            .child("Regex")
                             .animated("regex-toggle", Motion::snappy())
                             .bg(if self.filter.use_regex {
                                 pal.accent
