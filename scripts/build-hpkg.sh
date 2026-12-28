@@ -59,7 +59,21 @@ mkdir -p "$OUT_DIR"
 cp "$BINARY" "$STAGE_DIR/apps/Console"
 chmod 0755 "$STAGE_DIR/apps/Console"
 
-python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/Console" "$ROOT_DIR/packaging/RenkuConsole.rdef"
+RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"; [[ -x "$RC_TOOL" ]] || RC_TOOL="$(command -v rc 2>/dev/null || true)"
+XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"; [[ -x "$XRES_TOOL" ]] || XRES_TOOL="$(command -v xres 2>/dev/null || true)"
+RESATTR_TOOL="${RESATTR_TOOL:-$TOOLS_DIR/resattr/resattr}"; [[ -x "$RESATTR_TOOL" ]] || RESATTR_TOOL="$(command -v resattr 2>/dev/null || true)"
+SETTYPE_TOOL="${SETTYPE_TOOL:-$TOOLS_DIR/settype}"; [[ -x "$SETTYPE_TOOL" ]] || SETTYPE_TOOL="$(command -v settype 2>/dev/null || true)"
+
+if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
+  RSRC_TMP="$STAGE_DIR/Console.rsrc"
+  "$RC_TOOL" -o "$RSRC_TMP" "$ROOT_DIR/packaging/RenkuConsole.rdef"
+  "$XRES_TOOL" -o "$STAGE_DIR/apps/Console" "$RSRC_TMP"
+  [[ -x "$RESATTR_TOOL" ]] && "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/Console" "$RSRC_TMP"
+  [[ -x "$SETTYPE_TOOL" ]] && "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/Console"
+  rm -f "$RSRC_TMP"
+else
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/Console" "$ROOT_DIR/packaging/RenkuConsole.rdef"
+fi
 python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/Console" \
   "application/x-vnd.RenkuOS-Console" "$ROOT_DIR/packaging/RenkuConsole.rdef"
 
