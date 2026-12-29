@@ -3,6 +3,7 @@
 
 #include <Message.h>
 #include <MimeType.h>
+#include <String.h>
 #include <stdio.h>
 
 int main() {
@@ -27,6 +28,11 @@ int main() {
         BMessage exts;
         if (exts.AddString("extensions", "report") == B_OK)
             (void)mime.SetFileExtensions(&exts);
+    }
+
+    BString existingRule;
+    if (mime.GetSnifferRule(&existingRule) != B_OK || existingRule.Length() == 0) {
+        (void)mime.SetSnifferRule("0.60 (\"Debug information for team \")");
     }
 
     char currentPreferred[B_MIME_TYPE_LENGTH] = { 0 };
