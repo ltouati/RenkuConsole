@@ -2,41 +2,118 @@
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
 #
-# Live QEMU E2E suite for RenkuConsole:
-#   1. Verifies Console installation & --help.
-#   2. Creates a synthetic multi-severity system log file and opens it in
-#      Console (--file --light --locale fr) to verify parsing and rendering.
-#   3. Launches Console in --demo --dark mode and captures screenshots of both.
+# Deep QEMU E2E test suite for RenkuConsole with per-case ✓/✗ reporting.
 
 set -euo pipefail
 
-echo "=== [RenkuConsole E2E] Starting ==="
-test -x /boot/system/apps/Console
-/boot/system/apps/Console --help >/dev/null
+SIG="application/x-vnd.RenkuOS-Console"
+LOG_FIX="/tmp/e2e_sample.log"
+REPORT_FIX="/boot/home/Desktop/E2EApp-999.report"
+CFG_DIR="/boot/home/config/settings/RenkuConsole"
+RECENT="$CFG_DIR/recent_logs.txt"
+SAVED_FILTERS="$CFG_DIR/saved_filters.json"
+mkdir -p "$CFG_DIR"
 
-LOG_FIX="/tmp/console_e2e.log"
-cat > "$LOG_FIX" <<'LOG'
-KERN: RenkuOS kernel initialized cleanly
-USER 'app_server'[124]: Desktop compositor ready (software mode)
-DAEMON 'net_server'[48]: virtio_net link up 10.0.2.15
-USER 'Drop'[310]: WARN peer discovery timeout, retrying
-USER 'AirPrint'[311]: ERROR mock printer offline test line
-LOG
+case_setup_fixtures() {
+  test -x /boot/system/apps/Console
+  /boot/system/apps/Console --help
+  cat > "$LOG_FIX" <<'EOF'
+KERN: [12345] RenkuOS kernel booted cleanly in QEMU
+USER 'app_server'[101]: Display initialized at 1024x768
+USER 'net_server'[202]: DHCP lease acquired 10.0.2.15
+USER 'e2e_app'[303]: WARN simulated warning message
+USER 'e2e_app'[303]: ERROR critical disk failure detected
+USER 'e2e_app'[303]: ERROR ignored synthetic noise
+EOF
+  cat > "$REPORT_FIX" <<'EOF'
+Debug information for team /boot/system/apps/E2EApp (999):
+CPU(s): 4x Intel Core
+State: Debugged
+Thread 999 "main" running on CPU 0:
+  0x00007f0012345678  libroot.so + 0x1234
+  0x00007f0099990000  E2EApp::CrashNow() + 0x42
+EOF
+}
 
-# 1. Open synthetic log file in Light French mode
-/boot/system/apps/Console --file "$LOG_FIX" --light --locale fr </dev/null >/tmp/console_file.log 2>&1 &
-sleep 3
-e2e_wait_proc "/boot/system/apps/Console" 10
-e2e_screenshot console_file_fr
-e2e_kill_app "/boot/system/apps/Console"
-sleep 1
+case_filter_regex_and_export() {
+  /boot/system/apps/Console --file "$LOG_FIX" --query "ERROR -ignored" \
+    --export-text /tmp/console_filtered.txt \
+    --export-jsonl /tmp/console_filtered.jsonl
+  grep -q "critical disk failure detected" /tmp/console_filtered.txt
+  ! grep -q "ignored synthetic noise" /tmp/console_filtered.txt
+  grep -q '"message":' /tmp/console_filtered.jsonl
+  grep -q "critical disk failure detected" /tmp/console_filtered.jsonl
 
-# 2. Launch demo stream in Dark mode
-/boot/system/apps/Console --demo --dark </dev/null >/tmp/console_demo.log 2>&1 &
-sleep 3
-e2e_wait_proc "/boot/system/apps/Console" 10
-e2e_screenshot console_demo_dark
-e2e_kill_app "/boot/system/apps/Console"
+  /boot/system/apps/Console --file "$LOG_FIX" --query "DHCP|10\.0\.2\.15" --regex \
+    --export-text /tmp/console_regex.txt
+  grep -q "DHCP lease acquired" /tmp/console_regex.txt
+  ! grep -q "critical disk failure" /tmp/console_regex.txt
 
-rm -f "$LOG_FIX"
-echo "=== [RenkuConsole E2E] PASS ==="
+  ! /boot/system/apps/Console --file "$LOG_FIX" --query "[unclosed" --regex --export-text /tmp/console_bad.txt 2>/dev/null
+}
+
+case_crash_report_and_symlink_refusal() {
+  /boot/system/apps/Console --file "$REPORT_FIX" --export-jsonl /tmp/console_crash.jsonl
+  grep -q "E2EApp" /tmp/console_crash.jsonl
+  grep -q "CrashNow" /tmp/console_crash.jsonl
+
+  printf 'do-not-overwrite\n' > /tmp/e2e_symlink_target.txt
+  ln -sf /tmp/e2e_symlink_target.txt /tmp/e2e_export_symlink.txt
+  ! /boot/system/apps/Console --file "$LOG_FIX" --export-text /tmp/e2e_export_symlink.txt 2>/dev/null
+  grep -qx "do-not-overwrite" /tmp/e2e_symlink_target.txt
+  rm -f /tmp/e2e_symlink_target.txt /tmp/e2e_export_symlink.txt
+}
+
+case_all_four_sources_and_malformed_saved_filters() {
+  printf '{not-valid-json' > "$SAVED_FILTERS"
+  for src in syslog kernel crashes old; do
+    /boot/system/apps/Console --source "$src" --light < /dev/null > "/tmp/console_src_${src}.log" 2>&1 &
+    PID=$!
+    e2e_wait_proc "apps/Console" 15
+    sleep 2
+    kill -0 "$PID"
+    [ "$src" = "crashes" ] && e2e_screenshot console_crashes_light
+    hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Console"
+    wait "$PID" 2>/dev/null || true
+  done
+  rm -f "$SAVED_FILTERS" "$REPORT_FIX"
+}
+
+case_live_tail_bcopy_and_recent_logs() {
+  rm -f "$RECENT"
+  /boot/system/apps/Console --file "$LOG_FIX" --light --locale fr < /dev/null > /tmp/console_file.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Console" 15
+  sleep 2
+  printf "USER 'e2e_tail'[777]: LIVE_TAIL_APPEND_OK\n" >> "$LOG_FIX"
+  sleep 1.5
+  e2e_screenshot console_file_fr
+  clipboard -c >/dev/null 2>&1 || true
+  hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
+  sleep 0.5
+  CLIP_TXT="$(clipboard -p 2>/dev/null || true)"
+  test -n "$CLIP_TXT"
+  kill -0 "$PID"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Console"
+  wait "$PID" 2>/dev/null || true
+  test -f "$RECENT"
+  grep -q "$LOG_FIX" "$RECENT"
+}
+
+case_demo_dark_en() {
+  /boot/system/apps/Console --demo --dark --locale en < /dev/null > /tmp/console_demo.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Console" 15
+  sleep 2.5
+  e2e_screenshot console_demo_dark
+  kill -0 "$PID"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Console"
+  wait "$PID" 2>/dev/null || true
+}
+
+e2e_run "CLI --help and log/crash-report fixture setup" case_setup_fixtures
+e2e_run "Term+negation & regex filtering with Plain Text / JSONL export" case_filter_regex_and_export
+e2e_run "Crash .report stack-frame parsing and symlink export refusal" case_crash_report_and_symlink_refusal
+e2e_run "All 4 --source modes (syslog/kernel/crashes/old) + malformed saved_filters.json" case_all_four_sources_and_malformed_saved_filters
+e2e_run "Live TailReader append, B_COPY clipboard, recent_logs.txt & Light FR GUI" case_live_tail_bcopy_and_recent_logs
+e2e_run "Dark EN --demo GUI" case_demo_dark_en

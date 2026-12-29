@@ -8,8 +8,13 @@ mod ui;
 use crate::ui::ConsoleView;
 use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_renku::RenkuPlatform;
+use renku_console::filter::LogFilter;
 use renku_console::i18n::{APP_SIGNATURE, Catalog};
 use renku_console::model::{LogSource, safe_ui_scale};
+use renku_console::source::{
+    ExportFormat, TailReader, demo_entries, export_entries, load_crash_reports,
+    load_single_crash_report, resolve_previous_syslog_path,
+};
 use renku_kit::HaikuTheme;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,10 +25,61 @@ fn print_help() {
     println!("Usage: renku-console [options] [path]");
     println!("  --source <syslog|kernel|crashes|old>   Initial log source");
     println!("  --file <path>                          Open a specific log or .report file");
+    println!("  --query <expr>                         Filter expression (with --export-*)");
+    println!("  --regex                                Treat --query as regex");
+    println!("  --export-text <path>                   Headlessly filter & export plain text");
+    println!("  --export-jsonl <path>                  Headlessly filter & export JSONL");
     println!("  --demo                                 Load realistic sample logs");
     println!("  --dark / --light                       Force Dark or Light theme");
     println!("  --locale <locale>                      Override locale (en, de, es, fr, ja)");
     println!("  -h, --help                             Show this help message");
+}
+
+fn load_entries_for_export(source: &LogSource, demo: bool) -> Result<Vec<renku_console::model::LogEntry>, String> {
+    if demo {
+        return Ok(demo_entries());
+    }
+    match source {
+        LogSource::LiveSyslog => {
+            let mut tr = TailReader::new(PathBuf::from("/var/log/syslog"));
+            tr.read_initial_entries("syslog")
+        }
+        LogSource::KernelBoot => {
+            let mut tr = TailReader::new(PathBuf::from("/var/log/syslog"));
+            Ok(tr
+                .read_initial_entries("syslog")?
+                .into_iter()
+                .filter(|e| e.is_kernel)
+                .collect())
+        }
+        LogSource::OldSyslog => {
+            let p = resolve_previous_syslog_path(std::path::Path::new("/var/log"));
+            let mut tr = TailReader::new(p);
+            tr.read_initial_entries("syslog.old")
+        }
+        LogSource::CrashReports => {
+            let dirs = vec![
+                PathBuf::from("/var/log/debug_reports"),
+                PathBuf::from("/boot/home/Desktop"),
+            ];
+            Ok(load_crash_reports(&dirs))
+        }
+        LogSource::CustomFile(p) => {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("report"))
+            {
+                Ok(vec![load_single_crash_report(p)?])
+            } else {
+                let mut tr = TailReader::new(p.clone());
+                let label = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("custom");
+                tr.read_initial_entries(label)
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -31,6 +87,10 @@ fn main() -> ExitCode {
     let mut demo_mode = false;
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
+    let mut query_arg: Option<String> = None;
+    let mut use_regex = false;
+    let mut export_text_out: Option<PathBuf> = None;
+    let mut export_jsonl_out: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -42,7 +102,23 @@ fn main() -> ExitCode {
             "--demo" => demo_mode = true,
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
+            "--regex" => use_regex = true,
             "--locale" => locale_override = args.next(),
+            "--query" => query_arg = args.next(),
+            "--export-text" => match args.next() {
+                Some(p) => export_text_out = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("Error: --export-text requires a path");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--export-jsonl" => match args.next() {
+                Some(p) => export_jsonl_out = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("Error: --export-jsonl requires a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--source" => {
                 if let Some(val) = args.next() {
                     initial_source = match val.as_str() {
@@ -63,6 +139,49 @@ fn main() -> ExitCode {
             }
             _ => {}
         }
+    }
+
+    if export_text_out.is_some() || export_jsonl_out.is_some() {
+        let entries = match load_entries_for_export(&initial_source, demo_mode) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] load entries failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut filter = LogFilter::default();
+        if let Some(q) = query_arg {
+            filter.query = q;
+        }
+        filter.use_regex = use_regex;
+        let compiled = filter.compile();
+        if let renku_console::filter::CompiledQuery::InvalidRegex(err) = &compiled {
+            eprintln!("[ERROR] invalid regex: {err}");
+            return ExitCode::FAILURE;
+        }
+        let matched: Vec<&renku_console::model::LogEntry> = entries
+            .iter()
+            .filter(|e| filter.matches(e, &compiled))
+            .collect();
+        if let Some(out) = export_text_out {
+            match export_entries(&out, &matched, ExportFormat::Text) {
+                Ok(n) => println!("[OK] exported {n} entries (text) -> {}", out.display()),
+                Err(e) => {
+                    eprintln!("[ERROR] export text failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if let Some(out) = export_jsonl_out {
+            match export_entries(&out, &matched, ExportFormat::JsonLines) {
+                Ok(n) => println!("[OK] exported {n} entries (jsonl) -> {}", out.display()),
+                Err(e) => {
+                    eprintln!("[ERROR] export jsonl failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
     }
 
     let catalog = Catalog::load_for_locale(locale_override.as_deref());
