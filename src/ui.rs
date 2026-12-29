@@ -3413,64 +3413,92 @@ mod tests {
                 click(cx, 920.0, 43.0);
                 assert!(handle.update(cx, |v, _, _| v.search_focused).unwrap());
 
-                // Locate severity chips across center of filter bar (x ~ 350..690)
-                // Click Error chip, then Fault chip, then All chip
-                let mut clicked_error = false;
-                for x in (340..720).step_by(20) {
-                    click(cx, x as f32, 43.0);
-                    if handle
-                        .update(cx, |v, _, _| {
-                            !v.filter.severities.is_all()
-                                && v.filter.severities.contains(Severity::Error)
-                                && !v.filter.severities.contains(Severity::Info)
+                // Locate severity chips across filter bar (y = 43.0) without letting earlier
+                // multi-select clicks accumulate across probes on different Linux font metrics.
+                let mut error_x = None;
+                let mut fault_x = None;
+                let mut all_x = None;
+                for x in (200..820).step_by(12) {
+                    handle
+                        .update(cx, |v, _, cx| {
+                            v.filter.severities = SeverityMask::ALL;
+                            v.search_focused = true;
+                            v.rebuild_filtered();
+                            cx.notify();
                         })
-                        .unwrap()
+                        .unwrap();
+                    draw(cx);
+                    click(cx, x as f32, 43.0);
+                    let (mask, search_focused) = handle
+                        .update(cx, |v, _, _| (v.filter.severities, v.search_focused))
+                        .unwrap();
+                    if error_x.is_none()
+                        && !mask.is_all()
+                        && mask.contains(Severity::Error)
+                        && !mask.contains(Severity::Info)
+                        && !mask.contains(Severity::Fault)
                     {
-                        clicked_error = true;
-                        // Clicking severity chip must blur search_focused!
-                        assert!(!handle.update(cx, |v, _, _| v.search_focused).unwrap());
-                        break;
+                        error_x = Some(x as f32);
+                        assert!(!search_focused, "clicking Error chip must blur search_focused");
+                    } else if fault_x.is_none()
+                        && !mask.is_all()
+                        && mask.contains(Severity::Fault)
+                        && !mask.contains(Severity::Error)
+                    {
+                        fault_x = Some(x as f32);
                     }
                 }
-                assert!(clicked_error, "must click Error severity chip");
+                let error_x = error_x.expect("must locate Error severity chip");
+                let fault_x = fault_x.expect("must locate Fault severity chip");
+
+                // Reset to All + focused search, then click Error -> multi-select Fault -> click All
+                handle
+                    .update(cx, |v, _, cx| {
+                        v.filter.severities = SeverityMask::ALL;
+                        v.search_focused = true;
+                        v.rebuild_filtered();
+                        cx.notify();
+                    })
+                    .unwrap();
+                draw(cx);
+                click(cx, error_x, 43.0);
+                assert!(!handle.update(cx, |v, _, _| v.search_focused).unwrap());
+                assert!(handle
+                    .update(cx, |v, _, _| {
+                        !v.filter.severities.is_all()
+                            && v.filter.severities.contains(Severity::Error)
+                            && !v.filter.severities.contains(Severity::Info)
+                    })
+                    .unwrap());
                 let err_count = handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap();
                 assert_eq!(err_count, 1);
 
                 // Click Fault chip to multi-select Error + Fault
-                let mut clicked_fault = false;
-                for x in (500..760).step_by(20) {
-                    click(cx, x as f32, 43.0);
-                    if handle
-                        .update(cx, |v, _, _| {
-                            v.filter.severities.contains(Severity::Error)
-                                && v.filter.severities.contains(Severity::Fault)
-                                && !v.filter.severities.contains(Severity::Info)
-                        })
-                        .unwrap()
-                    {
-                        clicked_fault = true;
-                        break;
-                    }
-                }
-                assert!(clicked_fault, "must multi-select Fault severity chip");
+                click(cx, fault_x, 43.0);
+                assert!(handle
+                    .update(cx, |v, _, _| {
+                        v.filter.severities.contains(Severity::Error)
+                            && v.filter.severities.contains(Severity::Fault)
+                            && !v.filter.severities.contains(Severity::Info)
+                    })
+                    .unwrap());
                 assert_eq!(
                     handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
                     2
                 );
 
-                // Click All chip to reset severity mask
-                let mut clicked_all = false;
-                for x in (260..460).step_by(20) {
+                // Locate and click All chip to reset severity mask
+                for x in (180..error_x as i32).step_by(12) {
                     click(cx, x as f32, 43.0);
                     if handle
                         .update(cx, |v, _, _| v.filter.severities.is_all())
                         .unwrap()
                     {
-                        clicked_all = true;
+                        all_x = Some(x as f32);
                         break;
                     }
                 }
-                assert!(clicked_all, "must reset to All via All chip");
+                assert!(all_x.is_some(), "must reset to All via All chip");
                 assert_eq!(
                     handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
                     13
