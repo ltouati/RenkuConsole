@@ -7,7 +7,9 @@
 set -euo pipefail
 
 SIG="application/x-vnd.RenkuOS-Console"
-LOG_FIX="/tmp/e2e_sample.log"
+OUT_DIR="/boot/system/cache/tmp/e2e_console"
+rm -rf "$OUT_DIR" && mkdir -p "$OUT_DIR"
+LOG_FIX="$OUT_DIR/e2e_sample.log"
 REPORT_FIX="/boot/home/Desktop/E2EApp-999.report"
 CFG_DIR="/boot/home/config/settings/RenkuConsole"
 RECENT="$CFG_DIR/recent_logs.txt"
@@ -37,31 +39,30 @@ EOF
 
 case_filter_regex_and_export() {
   /boot/system/apps/Console --file "$LOG_FIX" --query "ERROR -ignored" \
-    --export-text /tmp/console_filtered.txt \
-    --export-jsonl /tmp/console_filtered.jsonl
-  grep -q "critical disk failure detected" /tmp/console_filtered.txt
-  ! grep -q "ignored synthetic noise" /tmp/console_filtered.txt
-  grep -q '"message":' /tmp/console_filtered.jsonl
-  grep -q "critical disk failure detected" /tmp/console_filtered.jsonl
+    --export-text "$OUT_DIR/console_filtered.txt" \
+    --export-jsonl "$OUT_DIR/console_filtered.jsonl"
+  grep -q "critical disk failure detected" "$OUT_DIR/console_filtered.txt"
+  ! grep -q "ignored synthetic noise" "$OUT_DIR/console_filtered.txt"
+  grep -q '"message":' "$OUT_DIR/console_filtered.jsonl"
+  grep -q "critical disk failure detected" "$OUT_DIR/console_filtered.jsonl"
 
   /boot/system/apps/Console --file "$LOG_FIX" --query "DHCP|10\.0\.2\.15" --regex \
-    --export-text /tmp/console_regex.txt
-  grep -q "DHCP lease acquired" /tmp/console_regex.txt
-  ! grep -q "critical disk failure" /tmp/console_regex.txt
+    --export-text "$OUT_DIR/console_regex.txt"
+  grep -q "DHCP lease acquired" "$OUT_DIR/console_regex.txt"
+  ! grep -q "critical disk failure" "$OUT_DIR/console_regex.txt"
 
-  ! /boot/system/apps/Console --file "$LOG_FIX" --query "[unclosed" --regex --export-text /tmp/console_bad.txt 2>/dev/null
+  ! /boot/system/apps/Console --file "$LOG_FIX" --query "[unclosed" --regex --export-text "$OUT_DIR/console_bad.txt" 2>/dev/null
 }
 
 case_crash_report_and_symlink_refusal() {
-  /boot/system/apps/Console --file "$REPORT_FIX" --export-jsonl /tmp/console_crash.jsonl
-  grep -q "E2EApp" /tmp/console_crash.jsonl
-  grep -q "CrashNow" /tmp/console_crash.jsonl
+  /boot/system/apps/Console --file "$REPORT_FIX" --export-jsonl "$OUT_DIR/console_crash.jsonl"
+  grep -q "E2EApp" "$OUT_DIR/console_crash.jsonl"
+  grep -q "CrashNow" "$OUT_DIR/console_crash.jsonl"
 
-  printf 'do-not-overwrite\n' > /tmp/e2e_symlink_target.txt
-  ln -sf /tmp/e2e_symlink_target.txt /tmp/e2e_export_symlink.txt
-  ! /boot/system/apps/Console --file "$LOG_FIX" --export-text /tmp/e2e_export_symlink.txt 2>/dev/null
-  grep -qx "do-not-overwrite" /tmp/e2e_symlink_target.txt
-  rm -f /tmp/e2e_symlink_target.txt /tmp/e2e_export_symlink.txt
+  printf 'do-not-overwrite\n' > "$OUT_DIR/e2e_symlink_target.txt"
+  ln -sf "$OUT_DIR/e2e_symlink_target.txt" "$OUT_DIR/e2e_export_symlink.txt"
+  ! /boot/system/apps/Console --file "$LOG_FIX" --export-text "$OUT_DIR/e2e_export_symlink.txt" 2>/dev/null
+  grep -qx "do-not-overwrite" "$OUT_DIR/e2e_symlink_target.txt"
 }
 
 case_all_four_sources_and_malformed_saved_filters() {
