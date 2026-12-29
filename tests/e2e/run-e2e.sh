@@ -65,6 +65,29 @@ case_crash_report_and_symlink_refusal() {
   grep -qx "do-not-overwrite" "$OUT_DIR/e2e_symlink_target.txt"
 }
 
+case_mime_registration() {
+  test -x /boot/system/bin/renku-console-register-mime
+  /boot/system/bin/renku-console-register-mime
+  catattr META:PREF_APP /boot/home/config/settings/mime_db/text/x-debug-report | grep -iq "$SIG"
+  MIME_PROBE="$OUT_DIR/mime_probe.report"
+  printf 'Debug information for team /boot/system/apps/MimeProbe (1):\n' > "$MIME_PROBE"
+  mimeset -f "$MIME_PROBE" >/dev/null 2>&1 || true
+  catattr BEOS:TYPE "$MIME_PROBE" | grep -q "text/x-debug-report"
+}
+
+case_cli_sources_and_exports() {
+  ! /boot/system/apps/Console --source bogus --demo --export-text "$OUT_DIR/bogus.txt" 2>/dev/null
+  ! /boot/system/apps/Console --source bogus 2>/dev/null
+  test ! -e "$OUT_DIR/bogus.txt"
+
+  /boot/system/apps/Console --demo --export-text "$OUT_DIR/demo_export.txt"
+  grep -q "RenkuOS kernel_x86_64 booted" "$OUT_DIR/demo_export.txt"
+
+  /boot/system/apps/Console --source kernel --export-jsonl "$OUT_DIR/kernel_export.jsonl"
+  test -s "$OUT_DIR/kernel_export.jsonl"
+  grep -q '"message":' "$OUT_DIR/kernel_export.jsonl"
+}
+
 case_all_four_sources_and_malformed_saved_filters() {
   printf '{not-valid-json' > "$SAVED_FILTERS"
   for src in syslog kernel crashes old; do
@@ -87,13 +110,19 @@ case_live_tail_bcopy_and_recent_logs() {
   e2e_wait_proc "apps/Console" 15
   sleep 2
   printf "USER 'e2e_tail'[777]: LIVE_TAIL_APPEND_OK\n" >> "$LOG_FIX"
-  sleep 1.5
+  CLIP_TXT=""
+  for _ in 1 2 3 4 5; do
+    sleep 1
+    clipboard -c >/dev/null 2>&1 || true
+    hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
+    sleep 0.5
+    CLIP_TXT="$(clipboard -p 2>/dev/null || true)"
+    if echo "$CLIP_TXT" | grep -q "LIVE_TAIL_APPEND_OK"; then
+      break
+    fi
+  done
   e2e_screenshot console_file_fr
-  clipboard -c >/dev/null 2>&1 || true
-  hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
-  sleep 0.5
-  CLIP_TXT="$(clipboard -p 2>/dev/null || true)"
-  test -n "$CLIP_TXT"
+  echo "$CLIP_TXT" | grep -q "LIVE_TAIL_APPEND_OK"
   kill -0 "$PID"
   hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Console"
   wait "$PID" 2>/dev/null || true
@@ -113,6 +142,8 @@ case_demo_dark_en() {
 }
 
 e2e_run "CLI --help and log/crash-report fixture setup" case_setup_fixtures
+e2e_run "MIME registration for .report (text/x-debug-report preferred app)" case_mime_registration
+e2e_run "CLI --source validation, --demo --export-text & --source kernel --export-jsonl" case_cli_sources_and_exports
 e2e_run "Term+negation & regex filtering with Plain Text / JSONL export" case_filter_regex_and_export
 e2e_run "Crash .report stack-frame parsing and symlink export refusal" case_crash_report_and_symlink_refusal
 e2e_run "All 4 --source modes (syslog/kernel/crashes/old) + malformed saved_filters.json" case_all_four_sources_and_malformed_saved_filters

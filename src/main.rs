@@ -35,6 +35,18 @@ fn print_help() {
     println!("  -h, --help                             Show this help message");
 }
 
+fn parse_source_arg(val: &str) -> Result<LogSource, String> {
+    match val {
+        "syslog" => Ok(LogSource::LiveSyslog),
+        "kernel" => Ok(LogSource::KernelBoot),
+        "crashes" => Ok(LogSource::CrashReports),
+        "old" | "previous" => Ok(LogSource::OldSyslog),
+        other => Err(format!(
+            "Unknown --source value '{other}' (expected: syslog, kernel, crashes, old)"
+        )),
+    }
+}
+
 fn load_entries_for_export(source: &LogSource, demo: bool) -> Result<Vec<renku_console::model::LogEntry>, String> {
     if demo {
         return Ok(demo_entries());
@@ -119,16 +131,19 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--source" => {
-                if let Some(val) = args.next() {
-                    initial_source = match val.as_str() {
-                        "kernel" => LogSource::KernelBoot,
-                        "crashes" => LogSource::CrashReports,
-                        "old" | "previous" => LogSource::OldSyslog,
-                        _ => LogSource::LiveSyslog,
-                    };
+            "--source" => match args.next() {
+                Some(val) => match parse_source_arg(&val) {
+                    Ok(src) => initial_source = src,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => {
+                    eprintln!("Error: --source requires a value (syslog, kernel, crashes, old)");
+                    return ExitCode::FAILURE;
                 }
-            }
+            },
             "--file" => {
                 if let Some(p) = args.next() {
                     initial_source = LogSource::CustomFile(PathBuf::from(p));
@@ -238,4 +253,20 @@ fn main() -> ExitCode {
     });
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_source_arg_accepts_known_and_rejects_unknown() {
+        assert_eq!(parse_source_arg("syslog"), Ok(LogSource::LiveSyslog));
+        assert_eq!(parse_source_arg("kernel"), Ok(LogSource::KernelBoot));
+        assert_eq!(parse_source_arg("crashes"), Ok(LogSource::CrashReports));
+        assert_eq!(parse_source_arg("old"), Ok(LogSource::OldSyslog));
+        assert_eq!(parse_source_arg("previous"), Ok(LogSource::OldSyslog));
+        assert!(parse_source_arg("bogus").is_err());
+        assert!(parse_source_arg("").is_err());
+    }
 }

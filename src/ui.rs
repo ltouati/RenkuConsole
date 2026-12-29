@@ -109,6 +109,7 @@ pub struct ConsoleView {
     tail_stop_tx: Option<mpsc::SyncSender<()>>,
     tail_paused: Arc<AtomicBool>,
     settings_path: Option<PathBuf>,
+    recent_logs_path: Option<PathBuf>,
     print_settings: Option<Vec<u8>>,
     printing: bool,
     exporting: bool,
@@ -140,7 +141,11 @@ impl ConsoleView {
             .as_deref()
             .map(load_saved_filters)
             .unwrap_or_else(SavedFilter::built_in_presets);
-        let recent_logs = RecentLogs::load_default();
+        let recent_logs_path = RecentLogs::default_storage_path();
+        let recent_logs = recent_logs_path
+            .as_deref()
+            .map(RecentLogs::load_from_file)
+            .unwrap_or_default();
 
         let cancel_print = Arc::new(AtomicBool::new(false));
         let cancel_on_close = Arc::clone(&cancel_print);
@@ -189,6 +194,7 @@ impl ConsoleView {
             tail_stop_tx: None,
             tail_paused: Arc::new(AtomicBool::new(false)),
             settings_path,
+            recent_logs_path,
             print_settings: None,
             printing: false,
             exporting: false,
@@ -317,12 +323,7 @@ impl ConsoleView {
                 // Only record custom file into RecentLogs AFTER open_regular_nofollow succeeded!
                 if let Some(valid_path) = payload.loaded_custom_path {
                     view.recent_logs.record(valid_path);
-                    let to_save = view.recent_logs.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            to_save.save_default();
-                        })
-                        .detach();
+                    view.persist_recent_logs(cx);
                 }
                 view.rebuild_filtered();
                 view.jump_to_live_end();
@@ -336,15 +337,27 @@ impl ConsoleView {
         .detach();
     }
 
+    fn persist_recent_logs(&self, cx: &mut Context<Self>) {
+        if let Some(path) = self.recent_logs_path.clone() {
+            let to_save = self.recent_logs.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = to_save.save_to_file(&path);
+                })
+                .detach();
+        }
+    }
+
     fn jump_to_live_end(&mut self) {
         self.auto_scroll = true;
         if let Some(&last_buf_idx) = self.filtered_indices.last()
             && let Some(entry) = self.buffer.get(last_buf_idx)
+            && self.selected_entry_id != Some(entry.id)
         {
             self.selected_entry_id = Some(entry.id);
+            self.inspector_scroll.offset = 0;
         }
         self.table_scroll.offset = self.table_scroll.max_offset();
-        self.inspector_scroll.offset = 0;
     }
 
     fn drain_tail(&mut self) -> bool {
@@ -368,7 +381,7 @@ impl ConsoleView {
         if added {
             self.rebuild_filtered();
             if self.auto_scroll {
-                self.table_scroll.offset = self.table_scroll.max_offset();
+                self.jump_to_live_end();
             }
         }
         added
@@ -804,24 +817,14 @@ impl ConsoleView {
                         self.load_source_async(LogSource::CustomFile(path), false, cx);
                     } else {
                         self.recent_logs.remove(&path);
-                        let to_save = self.recent_logs.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                to_save.save_default();
-                            })
-                            .detach();
+                        self.persist_recent_logs(cx);
                         self.set_toast(self.catalog.tr("Failed to open log").to_string());
                     }
                 }
             }
             ConsoleCmd::ClearRecent => {
                 self.recent_logs.clear();
-                let to_save = self.recent_logs.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        to_save.save_default();
-                    })
-                    .detach();
+                self.persist_recent_logs(cx);
             }
             ConsoleCmd::ExportText => self.handle_export(ExportFormat::Text, cx),
             ConsoleCmd::ExportJsonLines => self.handle_export(ExportFormat::JsonLines, cx),
@@ -896,8 +899,12 @@ impl ConsoleView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
+        let key_lower = event.keystroke.key.to_ascii_lowercase();
+        let key = key_lower.as_str();
         let mods = event.keystroke.modifiers;
+        #[cfg(target_os = "haiku")]
+        let shortcut_mod = mods.platform || mods.control;
+        #[cfg(not(target_os = "haiku"))]
         let shortcut_mod = mods.alt || mods.control || mods.platform;
 
         // Route keyboard input into the Save Filter modal dialog when open.
@@ -906,7 +913,7 @@ impl ConsoleView {
                 "escape" => {
                     self.save_dialog = None;
                 }
-                "enter" => {
+                "enter" | "return" => {
                     self.confirm_save_filter_dialog(cx);
                 }
                 "backspace" => {
@@ -915,13 +922,19 @@ impl ConsoleView {
                         dlg.error = None;
                     }
                 }
+                "v" if shortcut_mod => {
+                    if let Some(txt) = cx.read_from_clipboard().and_then(|item| item.text())
+                        && let Some(ref mut dlg) = self.save_dialog
+                        && append_sanitized_input(&mut dlg.name, &txt, 48)
+                    {
+                        dlg.error = None;
+                    }
+                }
                 _ if !shortcut_mod => {
                     if let Some(ch) = event.keystroke.key_char.as_deref()
-                        && !ch.chars().all(|c| c.is_control())
                         && let Some(ref mut dlg) = self.save_dialog
-                        && dlg.name.chars().count() < 48
+                        && append_sanitized_input(&mut dlg.name, ch, 48)
                     {
-                        dlg.name.push_str(ch);
                         dlg.error = None;
                     }
                 }
@@ -935,8 +948,15 @@ impl ConsoleView {
             if self.menu_bar.open_menu.is_some() {
                 self.menu_bar.close();
                 self.open_submenu = None;
-            } else if self.search_focused || !self.filter.query.is_empty() {
-                self.search_focused = false;
+            } else if self.search_focused {
+                if !self.filter.query.is_empty() {
+                    self.filter.query.clear();
+                    self.active_saved_filter = None;
+                    self.rebuild_filtered();
+                } else {
+                    self.search_focused = false;
+                }
+            } else if !self.filter.query.is_empty() {
                 self.filter.query.clear();
                 self.active_saved_filter = None;
                 self.rebuild_filtered();
@@ -945,7 +965,22 @@ impl ConsoleView {
             return;
         }
 
+        // Block table navigation, shortcuts, and search typing while a top menu dropdown is open.
+        if self.menu_bar.open_menu.is_some() {
+            return;
+        }
+
         if shortcut_mod {
+            if key == "v" && self.search_focused {
+                if let Some(txt) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && append_sanitized_input(&mut self.filter.query, &txt, 128)
+                {
+                    self.active_saved_filter = None;
+                    self.rebuild_filtered();
+                    cx.notify();
+                }
+                return;
+            }
             let cmd = match key {
                 "o" => Some(ConsoleCmd::OpenFile),
                 "e" => Some(ConsoleCmd::ExportText),
@@ -1011,10 +1046,8 @@ impl ConsoleView {
                 self.rebuild_filtered();
                 cx.notify();
             } else if let Some(ch) = event.keystroke.key_char.as_deref()
-                && !ch.chars().all(|c| c.is_control())
-                && self.filter.query.chars().count() < 128
+                && append_sanitized_input(&mut self.filter.query, ch, 128)
             {
-                self.filter.query.push_str(ch);
                 self.active_saved_filter = None;
                 self.rebuild_filtered();
                 cx.notify();
@@ -1312,6 +1345,7 @@ impl Render for ConsoleView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(menu_bar_el)
             .child(filter_bar)
             .child(
@@ -1383,6 +1417,7 @@ impl ConsoleView {
                     .text_xs()
                     .flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_focused = false;
                         this.toggle_streaming(cx);
                         cx.notify();
                     }))
@@ -1590,6 +1625,7 @@ impl ConsoleView {
             .text_xs()
             .text_color(rgb(fg_color))
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.search_focused = false;
                 match target {
                     None => this.filter.severities = SeverityMask::ALL,
                     Some(sev) => this.filter.severities.toggle_chip(sev),
@@ -1788,6 +1824,7 @@ impl ConsoleView {
                                 }
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.search_focused = false;
                                 this.load_source_async(target_clone.clone(), false, cx);
                             }))
                             .child(
@@ -1833,6 +1870,7 @@ impl ConsoleView {
                                 }
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.search_focused = false;
                                 this.load_source_async(target.clone(), false, cx);
                             }))
                             .child(
@@ -1891,6 +1929,7 @@ impl ConsoleView {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.search_focused = false;
                                         if this
                                             .filter
                                             .team
@@ -1944,6 +1983,7 @@ impl ConsoleView {
                                             }))
                                             .hover(move |st| st.bg(rgb(pal.surface_hover)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.search_focused = false;
                                                 this.filter.toggle_exclude_team(&team_exc);
                                                 this.active_saved_filter = None;
                                                 this.rebuild_filtered();
@@ -1992,6 +2032,7 @@ impl ConsoleView {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.search_focused = false;
                                         this.apply_saved_filter(idx);
                                         cx.notify();
                                     }))
@@ -2005,6 +2046,7 @@ impl ConsoleView {
                                     .cursor_pointer()
                                     .text_color(rgb(if active { 0xE6F0FF } else { pal.muted }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.search_focused = false;
                                         this.delete_saved_filter(idx, cx);
                                         cx.notify();
                                     }))
@@ -2184,6 +2226,7 @@ impl ConsoleView {
                             .gap(px((8.0 * s).round()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.search_focused = false;
                                 this.selected_entry_id = Some(entry_id);
                                 this.auto_scroll = false;
                                 this.inspector_scroll.offset = 0;
@@ -2234,6 +2277,7 @@ impl ConsoleView {
                         .text_xs()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search_focused = false;
                             this.selected_entry_id = Some(entry_id);
                             this.auto_scroll = false;
                             this.inspector_scroll.offset = 0;
@@ -2307,6 +2351,7 @@ impl ConsoleView {
                 .gap(px((6.0 * s).round()))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.search_focused = false;
                     this.jump_to_live_end();
                     cx.notify();
                 }))
@@ -2551,6 +2596,7 @@ impl ConsoleView {
                                 pal.border
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_focused = false;
                                 this.inspector_mode = InspectorMode::Formatted;
                                 this.inspector_scroll.offset = 0;
                                 cx.notify();
@@ -2578,6 +2624,7 @@ impl ConsoleView {
                                 pal.border
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_focused = false;
                                 this.inspector_mode = InspectorMode::Raw;
                                 this.inspector_scroll.offset = 0;
                                 cx.notify();
@@ -2597,6 +2644,7 @@ impl ConsoleView {
                             .text_xs()
                             .text_color(rgb(pal.text))
                             .on_click(cx.listener(|this, _, win, cx| {
+                                this.search_focused = false;
                                 this.dispatch_cmd(ConsoleCmd::CopyEntry, win, cx);
                             }))
                             .child(copy_label.to_string()),
@@ -3049,6 +3097,23 @@ fn sanitize_dialog_title(title: &str) -> String {
     }
 }
 
+fn append_sanitized_input(target: &mut String, text: &str, max_chars: usize) -> bool {
+    let mut cur_len = target.chars().count();
+    let mut changed = false;
+    for ch in text.chars().take(4096) {
+        if cur_len >= max_chars {
+            break;
+        }
+        if is_unsafe_display_char(ch) {
+            continue;
+        }
+        target.push(ch);
+        cur_len += 1;
+        changed = true;
+    }
+    changed
+}
+
 fn validate_filepanel_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -3062,6 +3127,21 @@ fn validate_filepanel_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     Some(p.to_path_buf())
+}
+
+/// Parse `/boot/system/bin/filepanel` result from its exit status code and stdout.
+///
+/// Haiku's `filepanel` routinely exits with code `1` even after printing the chosen
+/// path to stdout (`BFilePanel` posts `B_CANCEL` while hiding right after `RefsReceived`).
+/// Accept exit codes `0` and `1` and rely on non-empty validated stdout to distinguish
+/// selection from cancellation.
+fn parse_filepanel_output(exit_code: Option<i32>, stdout: &[u8]) -> Option<PathBuf> {
+    if !matches!(exit_code, Some(0 | 1)) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let line = text.lines().next()?;
+    validate_filepanel_path(line)
 }
 
 fn run_haiku_filepanel_open(title: &str) -> Option<PathBuf> {
@@ -3088,15 +3168,13 @@ fn run_haiku_filepanel_open(title: &str) -> Option<PathBuf> {
         use std::io::Read;
         let _ = stdout.take(4096).read_to_end(&mut buf);
     }
-    if !child.wait().ok().is_some_and(|s| s.success()) {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&buf)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    validate_filepanel_path(&line)
+    let status = child.wait().ok()?;
+    let code = if status.success() {
+        Some(0)
+    } else {
+        status.code()
+    };
+    parse_filepanel_output(code, &buf)
 }
 
 fn run_haiku_filepanel_save(title: &str, default_name: &str) -> Result<Option<PathBuf>, String> {
@@ -3129,22 +3207,18 @@ fn run_haiku_filepanel_save(title: &str, default_name: &str) -> Result<Option<Pa
     let status = child
         .wait()
         .map_err(|e| format!("filepanel wait failed: {e}"))?;
-    if !status.success() {
-        // Exit code 1 is user Cancel in Haiku filepanel
-        return Ok(None);
-    }
-    let line = String::from_utf8_lossy(&buf)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    Ok(validate_filepanel_path(&line))
+    let code = if status.success() {
+        Some(0)
+    } else {
+        status.code()
+    };
+    Ok(parse_filepanel_output(code, &buf))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::point;
+    use gpui::{AppContext, point};
 
     #[test]
     fn scroll_delta_handles_non_finite_and_extreme_values_without_overflow() {
@@ -3180,5 +3254,1067 @@ mod tests {
         assert!(validate_filepanel_path("relative.log").is_none());
         assert!(validate_filepanel_path("/var/../etc/passwd").is_none());
         assert!(validate_filepanel_path("/var/log/\u{202E}bad.log").is_none());
+    }
+
+    #[test]
+    fn parse_filepanel_output_accepts_exit_0_and_1_with_path_and_rejects_cancel_or_error() {
+        assert_eq!(
+            parse_filepanel_output(Some(0), b"/var/log/syslog\n"),
+            Some(PathBuf::from("/var/log/syslog"))
+        );
+        // Haiku filepanel commonly exits 1 even after printing the chosen path
+        assert_eq!(
+            parse_filepanel_output(Some(1), b"/boot/home/Desktop/out.log\n"),
+            Some(PathBuf::from("/boot/home/Desktop/out.log"))
+        );
+        // Exit code 1 with empty/whitespace stdout means genuine user Cancel
+        assert_eq!(parse_filepanel_output(Some(1), b""), None);
+        assert_eq!(parse_filepanel_output(Some(1), b"   \n"), None);
+        // Exit code 2 or signal termination must be rejected even if stdout had text
+        assert_eq!(parse_filepanel_output(Some(2), b"/var/log/syslog\n"), None);
+        assert_eq!(parse_filepanel_output(None, b"/var/log/syslog\n"), None);
+        // Unsafe paths still rejected on exit 0 or 1
+        assert_eq!(parse_filepanel_output(Some(1), b"relative.log\n"), None);
+        assert_eq!(
+            parse_filepanel_output(Some(1), b"/var/../etc/passwd\n"),
+            None
+        );
+    }
+
+    fn key_down(
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: gpui::Modifiers,
+    ) -> gpui::PlatformInput {
+        gpui::PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers,
+                key: key.to_string(),
+                key_char: key_char.map(str::to_string),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn plain_key(key: &str, key_char: Option<&str>) -> gpui::PlatformInput {
+        key_down(key, key_char, gpui::Modifiers::default())
+    }
+
+    fn alt_mod() -> gpui::Modifiers {
+        gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        }
+    }
+
+    fn ctrl_mod() -> gpui::Modifiers {
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        }
+    }
+
+    fn click_at(x: f32, y: f32) -> [gpui::PlatformInput; 2] {
+        let pos = gpui::Point::new(px(x), px(y));
+        [
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            gpui::PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+            }),
+        ]
+    }
+
+    fn init_demo_state_sync(
+        view: &mut ConsoleView,
+        settings_path: Option<PathBuf>,
+        recent_logs_path: Option<PathBuf>,
+    ) {
+        // Cancel initial async load and hydrate deterministic demo entries synchronously.
+        view.load_gen = view.load_gen.wrapping_add(1);
+        view.stop_tail_worker();
+        view.loading = false;
+        view.demo_mode = true;
+        view.source = LogSource::LiveSyslog;
+        view.resolved_source_path = "/var/log/syslog".to_string();
+        view.discovered_logs.clear();
+        view.settings_path = settings_path;
+        view.saved_filters = SavedFilter::built_in_presets();
+        view.recent_logs_path = recent_logs_path;
+        view.recent_logs.clear();
+        view.buffer.clear();
+        for entry in demo_entries() {
+            view.buffer.push(entry);
+        }
+        view.crash_count = 1;
+        view.rebuild_filtered();
+        view.jump_to_live_end();
+    }
+
+    #[test]
+    fn headless_severity_search_paste_regex_and_blur_interactions() {
+        let platform = gpui_renku::RenkuPlatform::new_headless_software(10);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        let mut v =
+                            ConsoleView::new(theme, catalog, LogSource::LiveSyslog, true, window, cx);
+                        init_demo_state_sync(&mut v, None, None);
+                        v
+                    })
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: gpui::PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    for ev in click_at(x, y) {
+                        dispatch(cx, ev);
+                    }
+                };
+
+                draw(cx);
+
+                // 1. Severity chips multi-select (Error + Fault -> All)
+                // Filter bar y = 22..64 (center y = 43.0). Click search-box first to verify chips blur search.
+                click(cx, 920.0, 43.0);
+                assert!(handle.update(cx, |v, _, _| v.search_focused).unwrap());
+
+                // Locate severity chips across center of filter bar (x ~ 350..690)
+                // Click Error chip, then Fault chip, then All chip
+                let mut clicked_error = false;
+                for x in (340..720).step_by(20) {
+                    click(cx, x as f32, 43.0);
+                    if handle
+                        .update(cx, |v, _, _| {
+                            !v.filter.severities.is_all()
+                                && v.filter.severities.contains(Severity::Error)
+                                && !v.filter.severities.contains(Severity::Info)
+                        })
+                        .unwrap()
+                    {
+                        clicked_error = true;
+                        // Clicking severity chip must blur search_focused!
+                        assert!(!handle.update(cx, |v, _, _| v.search_focused).unwrap());
+                        break;
+                    }
+                }
+                assert!(clicked_error, "must click Error severity chip");
+                let err_count = handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap();
+                assert_eq!(err_count, 1);
+
+                // Click Fault chip to multi-select Error + Fault
+                let mut clicked_fault = false;
+                for x in (500..760).step_by(20) {
+                    click(cx, x as f32, 43.0);
+                    if handle
+                        .update(cx, |v, _, _| {
+                            v.filter.severities.contains(Severity::Error)
+                                && v.filter.severities.contains(Severity::Fault)
+                                && !v.filter.severities.contains(Severity::Info)
+                        })
+                        .unwrap()
+                    {
+                        clicked_fault = true;
+                        break;
+                    }
+                }
+                assert!(clicked_fault, "must multi-select Fault severity chip");
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
+                    2
+                );
+
+                // Click All chip to reset severity mask
+                let mut clicked_all = false;
+                for x in (260..460).step_by(20) {
+                    click(cx, x as f32, 43.0);
+                    if handle
+                        .update(cx, |v, _, _| v.filter.severities.is_all())
+                        .unwrap()
+                    {
+                        clicked_all = true;
+                        break;
+                    }
+                }
+                assert!(clicked_all, "must reset to All via All chip");
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
+                    13
+                );
+
+                // 2. Search focus via uppercase Alt+F (CapsLock), typing, Alt+V & Ctrl+V paste with sanitization
+                dispatch(cx, key_down("F", None, alt_mod()));
+                assert!(handle.update(cx, |v, _, _| v.search_focused).unwrap());
+
+                dispatch(cx, plain_key("i", Some("I")));
+                dispatch(cx, plain_key("m", Some("M")));
+                dispatch(cx, plain_key("a", Some("A")));
+                dispatch(cx, plain_key("p", Some("P")));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filter.query.clone()).unwrap(),
+                    "IMAP"
+                );
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
+                    1
+                );
+
+                // Click btn-clear-search ("×" on right edge of search-box)
+                draw(cx);
+                let mut cleared = false;
+                for x in (1030..1085).step_by(6) {
+                    click(cx, x as f32, 43.0);
+                    if handle
+                        .update(cx, |v, _, _| v.filter.query.is_empty())
+                        .unwrap()
+                    {
+                        cleared = true;
+                        break;
+                    }
+                }
+                assert!(cleared, "clicking btn-clear-search must clear query");
+
+                // Paste via Alt+V (with uppercase "V") & unsafe BiDi/control chars stripped
+                cx.update(|cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string("mail\u{202E}\0_".into()));
+                });
+                dispatch(cx, key_down("V", None, alt_mod()));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filter.query.clone()).unwrap(),
+                    "mail_"
+                );
+                // Paste via Ctrl+V
+                cx.update(|cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string("daemon\n".into()));
+                });
+                dispatch(cx, key_down("v", None, ctrl_mod()));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filter.query.clone()).unwrap(),
+                    "mail_daemon"
+                );
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
+                    1
+                );
+
+                // 3. Escape two-step in search: first clears query, second blurs search_focused
+                dispatch(cx, plain_key("escape", None));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.filter.query.is_empty(), "first Escape must clear search query");
+                    assert!(v.search_focused, "first Escape with query keeps search focused");
+                });
+                dispatch(cx, plain_key("escape", None));
+                assert!(
+                    !handle.update(cx, |v, _, _| v.search_focused).unwrap(),
+                    "second Escape with empty query must blur search_focused"
+                );
+
+                // 4. Regex toggle via btn-regex + invalid regex error banner + Clear Filters
+                click(cx, 1104.0, 43.0);
+                assert!(handle.update(cx, |v, _, _| v.filter.use_regex).unwrap());
+                dispatch(cx, key_down("f", None, alt_mod()));
+                for ch in ["[", "u", "n", "c", "l", "o", "s", "e", "d"] {
+                    dispatch(cx, plain_key(ch, Some(ch)));
+                }
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.regex_error.is_some(), "invalid regex must set regex_error banner");
+                });
+                let _ = handle.update(cx, |v, w, cx| {
+                    v.dispatch_cmd(ConsoleCmd::ClearFilters, w, cx);
+                });
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.filter.query.is_empty());
+                    assert!(!v.filter.use_regex);
+                    assert!(v.regex_error.is_none());
+                    assert_eq!(v.filtered_indices.len(), 13);
+                });
+
+                // 5. Outside clicks blur search_focused: log row, sidebar item, inspector button
+                draw(cx);
+                dispatch(cx, key_down("f", None, alt_mod()));
+                assert!(handle.update(cx, |v, _, _| v.search_focused).unwrap());
+                click(cx, 500.0, 110.0); // log row
+                assert!(
+                    !handle.update(cx, |v, _, _| v.search_focused).unwrap(),
+                    "clicking log row must blur search_focused"
+                );
+
+                dispatch(cx, key_down("f", None, alt_mod()));
+                click(cx, 80.0, 114.0); // sidebar CoreSource item
+                assert!(
+                    !handle.update(cx, |v, _, _| v.search_focused).unwrap(),
+                    "clicking sidebar item must blur search_focused"
+                );
+                // Re-hydrate sync after clicking sidebar source
+                let _ = handle.update(cx, |v, _, _| init_demo_state_sync(v, None, None));
+                draw(cx);
+
+                dispatch(cx, key_down("f", None, alt_mod()));
+                // Inspector header is at y ~ 521, right side has btn-insp-raw
+                let mut clicked_insp = false;
+                for x in (960..1080).step_by(15) {
+                    click(cx, x as f32, 521.0);
+                    if handle
+                        .update(cx, |v, _, _| v.inspector_mode == InspectorMode::Raw)
+                        .unwrap()
+                    {
+                        clicked_insp = true;
+                        assert!(
+                            !handle.update(cx, |v, _, _| v.search_focused).unwrap(),
+                            "clicking inspector button must blur search_focused"
+                        );
+                        break;
+                    }
+                }
+                assert!(clicked_insp, "must click inspector Raw button");
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless severity/search/regex/blur test must finish");
+    }
+
+    #[test]
+    fn headless_sidebar_sources_teams_and_saved_filters_modal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "renku_console_sidebar_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let saved_filters_path = tmp.join("saved_filters.json");
+
+        let platform = gpui_renku::RenkuPlatform::new_headless_software(60);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+        let sf_path_win = saved_filters_path.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let sf_path_init = sf_path_win.clone();
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        let mut v =
+                            ConsoleView::new(theme, catalog, LogSource::LiveSyslog, true, window, cx);
+                        init_demo_state_sync(&mut v, Some(sf_path_init), None);
+                        v
+                    })
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: gpui::PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    for ev in click_at(x, y) {
+                        dispatch(cx, ev);
+                    }
+                };
+
+                draw(cx);
+
+                // 1. Switch core sources via sidebar clicks (y: 114=syslog, 142=kernel, 170=crashes, 198=old)
+                click(cx, 80.0, 142.0);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.source, LogSource::KernelBoot);
+                    assert!(v.filter.kernel_only);
+                });
+                click(cx, 80.0, 170.0);
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.source.clone()).unwrap(),
+                    LogSource::CrashReports
+                );
+                click(cx, 80.0, 198.0);
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.source.clone()).unwrap(),
+                    LogSource::OldSyslog
+                );
+                click(cx, 80.0, 114.0);
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.source.clone()).unwrap(),
+                    LogSource::LiveSyslog
+                );
+
+                // Restore deterministic demo buffer (no discovered_logs so sidebar rows are fixed)
+                let sf_for_reset = sf_path_win.clone();
+                let _ = handle.update(cx, |v, _, _| {
+                    init_demo_state_sync(v, Some(sf_for_reset), None);
+                });
+                draw(cx);
+
+                // 2. Team include/exclude via sidebar clicks
+                // Row 0: SOURCES (72..100), 1..4: core (100..212), 5: TEAMS heading (212..240), 6: team-0 (240..268 -> y=254)
+                click(cx, 80.0, 254.0); // team-inc-0 ("kernel")
+                let included_team = handle.update(cx, |v, _, _| v.filter.team.clone()).unwrap();
+                assert_eq!(included_team.as_deref(), Some("kernel"));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
+                    3
+                );
+                // Clicking again toggles team include off
+                click(cx, 80.0, 254.0);
+                assert!(handle.update(cx, |v, _, _| v.filter.team.is_none()).unwrap());
+
+                // Click team-exc-0 ("-" button on right side of team-0 row)
+                let mut excluded = false;
+                for x in (195..232).step_by(5) {
+                    click(cx, x as f32, 254.0);
+                    if handle
+                        .update(cx, |v, _, _| !v.filter.excluded_teams.is_empty())
+                        .unwrap()
+                    {
+                        excluded = true;
+                        break;
+                    }
+                }
+                assert!(excluded, "clicking team-exc-0 must exclude team");
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.filtered_indices.len()).unwrap(),
+                    10
+                );
+                // Clear exclusion
+                let _ = handle.update(cx, |v, w, cx| {
+                    v.dispatch_cmd(ConsoleCmd::ClearFilters, w, cx);
+                });
+                draw(cx);
+
+                // 3. Apply built-in saved filter ("Errors & Faults")
+                // 8 top teams (rows 6..13 -> y=240..464), row 14: SAVED FILTERS + "+ Save" (464..492 -> y=478),
+                // row 15: sf-0 "Errors & Faults" (492..520 -> y=506)
+                click(cx, 80.0, 506.0);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.active_saved_filter, Some(0));
+                    assert_eq!(v.filtered_indices.len(), 2);
+                });
+
+                // 4. Open Save Filter modal via btn-save-filter (row 14 right side, y=478)
+                let mut modal_opened = false;
+                for x in (165..228).step_by(8) {
+                    click(cx, x as f32, 478.0);
+                    if handle.update(cx, |v, _, _| v.save_dialog.is_some()).unwrap() {
+                        modal_opened = true;
+                        break;
+                    }
+                }
+                assert!(modal_opened, "clicking btn-save-filter must open modal");
+
+                // Empty-name validation on "return" key
+                let _ = handle.update(cx, |v, _, _| {
+                    if let Some(ref mut dlg) = v.save_dialog {
+                        dlg.name.clear();
+                    }
+                });
+                dispatch(cx, plain_key("return", None));
+                let _ = handle.update(cx, |v, _, _| {
+                    let dlg = v.save_dialog.as_ref().expect("modal must stay open on empty name");
+                    assert!(dlg.error.is_some(), "empty name must set validation error");
+                });
+
+                // Typing with unsafe char filtered + Alt+V paste with sanitization + confirm via "return"
+                dispatch(cx, plain_key("n", Some("Net\u{202E}Ops")));
+                cx.update(|cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(" \x00Alert\n".into()));
+                });
+                dispatch(cx, key_down("v", None, alt_mod()));
+                let typed_name = handle
+                    .update(cx, |v, _, _| v.save_dialog.as_ref().unwrap().name.clone())
+                    .unwrap();
+                assert_eq!(typed_name, "NetOps Alert");
+
+                let count_before = handle.update(cx, |v, _, _| v.saved_filters.len()).unwrap();
+                dispatch(cx, plain_key("return", None));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.save_dialog.is_none(), "return must confirm and close modal");
+                    assert_eq!(v.saved_filters.len(), count_before + 1);
+                    assert_eq!(v.saved_filters.last().unwrap().name, "NetOps Alert");
+                    assert!(!v.saved_filters.last().unwrap().built_in);
+                });
+                draw(cx);
+
+                // Wait briefly for background persistence of saved_filters.json
+                for _ in 0..50 {
+                    if sf_path_win.exists() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                let reloaded = load_saved_filters(&sf_path_win);
+                assert!(
+                    reloaded.iter().any(|f| !f.built_in && f.name == "NetOps Alert"),
+                    "custom saved filter must persist to saved_filters.json"
+                );
+
+                // 5. Built-in saved filter cannot be deleted; custom filter can be deleted via sf-del-*
+                let len_with_custom = handle.update(cx, |v, _, _| v.saved_filters.len()).unwrap();
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.delete_saved_filter(0, cx);
+                    assert_eq!(
+                        v.saved_filters.len(),
+                        len_with_custom,
+                        "built-in saved filter must not be deletable"
+                    );
+                });
+
+                // Scroll sidebar down if needed so the custom saved filter row is visible and click sf-del-*
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.sidebar_scroll.scroll_by(10);
+                    cx.notify();
+                });
+                draw(cx);
+                let mut deleted_custom = false;
+                for y in (450..680).step_by(14) {
+                    for x in (195..228).step_by(8) {
+                        click(cx, x as f32, y as f32);
+                        if handle.update(cx, |v, _, _| v.saved_filters.len()).unwrap()
+                            == count_before
+                        {
+                            deleted_custom = true;
+                            break;
+                        }
+                    }
+                    if deleted_custom {
+                        break;
+                    }
+                }
+                assert!(deleted_custom, "clicking sf-del-* must delete custom saved filter");
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless sidebar & saved filters test must finish");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_table_nav_streaming_jump_live_shortcuts_and_scrollbar_drag() {
+        let platform = gpui_renku::RenkuPlatform::new_headless_software(20);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        let mut v =
+                            ConsoleView::new(theme, catalog, LogSource::LiveSyslog, true, window, cx);
+                        init_demo_state_sync(&mut v, None, None);
+                        v
+                    })
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: gpui::PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    for ev in click_at(x, y) {
+                        dispatch(cx, ev);
+                    }
+                };
+
+                draw(cx);
+
+                // 1. Row click pauses auto_scroll and shows btn-jump-live; clicking btn-jump-live resumes
+                let last_id = handle
+                    .update(cx, |v, _, _| v.buffer.get(v.buffer.len() - 1).unwrap().id)
+                    .unwrap();
+                let first_id = handle
+                    .update(cx, |v, _, _| v.buffer.get(0).unwrap().id)
+                    .unwrap();
+                assert_eq!(handle.update(cx, |v, _, _| v.selected_entry_id).unwrap(), Some(last_id));
+
+                click(cx, 500.0, 106.0); // row 0 (y=92..120)
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.selected_entry_id, Some(first_id));
+                    assert!(!v.auto_scroll, "row click must pause auto_scroll");
+                });
+                draw(cx);
+
+                // Click btn-jump-live pill (bottom-right of table area: y ~ 472, x ~ 1050)
+                let mut jumped = false;
+                for x in (990..1110).step_by(20) {
+                    click(cx, x as f32, 472.0);
+                    if handle.update(cx, |v, _, _| v.auto_scroll).unwrap() {
+                        jumped = true;
+                        break;
+                    }
+                }
+                assert!(jumped, "clicking btn-jump-live must resume auto_scroll");
+                assert_eq!(handle.update(cx, |v, _, _| v.selected_entry_id).unwrap(), Some(last_id));
+
+                // 2. Row click again + Alt+L resumes live tail
+                click(cx, 500.0, 106.0);
+                assert!(!handle.update(cx, |v, _, _| v.auto_scroll).unwrap());
+                dispatch(cx, key_down("L", None, alt_mod()));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.auto_scroll);
+                    assert_eq!(v.selected_entry_id, Some(last_id));
+                });
+
+                // 3. Live tail drain_tail auto-selects when auto_scroll=true, preserves selection when false
+                let (tx, rx) = mpsc::sync_channel::<Vec<LogEntry>>(4);
+                let _ = handle.update(cx, |v, _, _| {
+                    v.tail_rx = Some(rx);
+                });
+                let tail_entry_1 = LogEntry {
+                    id: 0,
+                    timestamp: "12:00:01".into(),
+                    severity: Severity::Info,
+                    team: "e2e_tail".into(),
+                    pid: Some(777),
+                    message: "LIVE_TAIL_APPEND_OK".into(),
+                    raw_line: "USER 'e2e_tail'[777]: LIVE_TAIL_APPEND_OK".into(),
+                    source_label: "syslog".into(),
+                    is_kernel: false,
+                    is_marker: false,
+                    crash_frames: Vec::new(),
+                };
+                tx.send(vec![tail_entry_1]).unwrap();
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.drain_tail());
+                    assert_eq!(
+                        v.selected_entry().map(|e| e.message.as_str()),
+                        Some("LIVE_TAIL_APPEND_OK"),
+                        "drain_tail must auto-select newest entry when auto_scroll is true"
+                    );
+                    // Now pause auto_scroll and verify next appended entry does NOT hijack selection
+                    v.auto_scroll = false;
+                });
+                let tail_entry_2 = LogEntry {
+                    id: 0,
+                    timestamp: "12:00:02".into(),
+                    severity: Severity::Info,
+                    team: "e2e_tail".into(),
+                    pid: Some(778),
+                    message: "SECOND_TAIL_LINE".into(),
+                    raw_line: "USER 'e2e_tail'[778]: SECOND_TAIL_LINE".into(),
+                    source_label: "syslog".into(),
+                    is_kernel: false,
+                    is_marker: false,
+                    crash_frames: Vec::new(),
+                };
+                tx.send(vec![tail_entry_2]).unwrap();
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.drain_tail());
+                    assert_eq!(
+                        v.selected_entry().map(|e| e.message.as_str()),
+                        Some("LIVE_TAIL_APPEND_OK"),
+                        "drain_tail must keep pinned selection when auto_scroll is false"
+                    );
+                    v.tail_rx = None;
+                });
+
+                // 4. Keyboard navigation: Home, Down, PageDown, Up, PageUp, End
+                dispatch(cx, plain_key("home", None));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.selected_entry_id, Some(first_id));
+                    assert!(!v.auto_scroll);
+                });
+                dispatch(cx, plain_key("down", None));
+                let second_id = handle.update(cx, |v, _, _| v.buffer.get(1).unwrap().id).unwrap();
+                assert_eq!(handle.update(cx, |v, _, _| v.selected_entry_id).unwrap(), Some(second_id));
+                dispatch(cx, plain_key("up", None));
+                assert_eq!(handle.update(cx, |v, _, _| v.selected_entry_id).unwrap(), Some(first_id));
+                dispatch(cx, plain_key("pagedown", None));
+                let after_pgdn = handle.update(cx, |v, _, _| v.selected_entry_id).unwrap();
+                assert_ne!(after_pgdn, Some(first_id));
+                dispatch(cx, plain_key("pageup", None));
+                assert_eq!(handle.update(cx, |v, _, _| v.selected_entry_id).unwrap(), Some(first_id));
+                dispatch(cx, plain_key("end", None));
+                let newest_id = handle
+                    .update(cx, |v, _, _| v.buffer.get(v.buffer.len() - 1).unwrap().id)
+                    .unwrap();
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.selected_entry_id, Some(newest_id));
+                    assert!(v.auto_scroll);
+                });
+
+                // 5. Streaming toggle (btn-stream & Alt+S), Alt+M marker, Alt+B sidebar, Alt+I inspector, Alt+K clear, Alt+R reload
+                click(cx, 50.0, 43.0); // btn-stream
+                assert!(!handle.update(cx, |v, _, _| v.streaming).unwrap());
+                dispatch(cx, key_down("s", None, alt_mod()));
+                assert!(handle.update(cx, |v, _, _| v.streaming).unwrap());
+
+                let len_before_marker = handle.update(cx, |v, _, _| v.buffer.len()).unwrap();
+                dispatch(cx, key_down("m", None, alt_mod()));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.buffer.len(), len_before_marker + 1);
+                    assert!(v.selected_entry().is_some_and(|e| e.is_marker));
+                });
+
+                dispatch(cx, key_down("B", None, alt_mod()));
+                assert!(!handle.update(cx, |v, _, _| v.show_sidebar).unwrap());
+                dispatch(cx, key_down("b", None, alt_mod()));
+                assert!(handle.update(cx, |v, _, _| v.show_sidebar).unwrap());
+
+                dispatch(cx, key_down("I", None, alt_mod()));
+                assert!(!handle.update(cx, |v, _, _| v.show_inspector).unwrap());
+                dispatch(cx, key_down("i", None, alt_mod()));
+                assert!(handle.update(cx, |v, _, _| v.show_inspector).unwrap());
+
+                // 6. Scrollbar drag cleared on mouse-up outside window (on_mouse_up_out)
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| {
+                    v.table_scroll.begin_drag(150.0);
+                    v.active_drag = Some((DragTarget::Table, 200.0));
+                });
+                dispatch(
+                    cx,
+                    gpui::PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: gpui::Point::new(px(-50.0), px(-50.0)),
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                    }),
+                );
+                assert!(
+                    handle.update(cx, |v, _, _| v.active_drag.is_none()).unwrap(),
+                    "MouseUp outside window must clear active_drag via on_mouse_up_out"
+                );
+
+                // Alt+K clears buffer, Alt+R starts reload
+                dispatch(cx, key_down("k", None, alt_mod()));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.buffer.is_empty());
+                    assert!(v.filtered_indices.is_empty());
+                    assert!(v.selected_entry_id.is_none());
+                });
+                dispatch(cx, key_down("r", None, alt_mod()));
+                assert!(handle.update(cx, |v, _, _| v.loading).unwrap());
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(
+            passed.get(),
+            "headless table/streaming/shortcuts/drag test must finish"
+        );
+    }
+
+    #[test]
+    fn headless_inspector_clipboard_recent_logs_and_menu_blocking() {
+        let tmp = std::env::temp_dir().join(format!(
+            "renku_console_inspector_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let recent_path = tmp.join("recent_logs.txt");
+        let sample_log = tmp.join("recent_sample.log");
+        std::fs::write(&sample_log, "USER 'recent_app'[42]: Loaded from recent\n").unwrap();
+
+        let platform = gpui_renku::RenkuPlatform::new_headless_software(60);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+        let rec_path_win = recent_path.clone();
+        let sample_log_win = sample_log.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let rec_init = rec_path_win.clone();
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        let mut v =
+                            ConsoleView::new(theme, catalog, LogSource::LiveSyslog, true, window, cx);
+                        init_demo_state_sync(&mut v, None, Some(rec_init));
+                        v
+                    })
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: gpui::PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    for ev in click_at(x, y) {
+                        dispatch(cx, ev);
+                    }
+                };
+
+                draw(cx);
+
+                // 1. Inspector Formatted / Raw toggle via clicks
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.inspector_mode).unwrap(),
+                    InspectorMode::Formatted
+                );
+                let mut switched_raw = false;
+                for x in (960..1080).step_by(12) {
+                    click(cx, x as f32, 521.0);
+                    if handle
+                        .update(cx, |v, _, _| v.inspector_mode == InspectorMode::Raw)
+                        .unwrap()
+                    {
+                        switched_raw = true;
+                        break;
+                    }
+                }
+                assert!(switched_raw, "clicking btn-insp-raw must switch to Raw");
+
+                let mut switched_fmt = false;
+                for x in (880..1010).step_by(12) {
+                    click(cx, x as f32, 521.0);
+                    if handle
+                        .update(cx, |v, _, _| v.inspector_mode == InspectorMode::Formatted)
+                        .unwrap()
+                    {
+                        switched_fmt = true;
+                        break;
+                    }
+                }
+                assert!(switched_fmt, "clicking btn-insp-fmt must switch back to Formatted");
+
+                // 2. Copy Entry on crash report (last demo entry is WebPositive crash with stack frames)
+                // Click btn-copy-entry on far right of inspector header (x ~ 1095, y = 521)
+                let mut copied_stack = false;
+                for x in (1040..1125).step_by(10) {
+                    click(cx, x as f32, 521.0);
+                    let clip = cx
+                        .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
+                        .unwrap_or_default();
+                    if clip.contains("libWebKitLegacy.so") {
+                        copied_stack = true;
+                        break;
+                    }
+                }
+                assert!(
+                    copied_stack,
+                    "btn-copy-entry on crash report must copy stack frames"
+                );
+
+                // Copy Entry on regular entry (first demo entry)
+                dispatch(cx, plain_key("home", None));
+                draw(cx);
+                let expected_raw = handle
+                    .update(cx, |v, _, _| v.selected_entry().unwrap().raw_line.clone())
+                    .unwrap();
+                click(cx, 1090.0, 521.0);
+                let clip_reg = cx
+                    .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
+                    .unwrap_or_default();
+                assert_eq!(clip_reg, expected_raw);
+
+                // Copy Raw Line & Copy All Filtered
+                let _ = handle.update(cx, |v, w, cx| {
+                    v.dispatch_cmd(ConsoleCmd::CopyRawLine, w, cx);
+                });
+                let clip_raw = cx
+                    .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
+                    .unwrap_or_default();
+                assert_eq!(clip_raw, expected_raw);
+
+                let _ = handle.update(cx, |v, w, cx| {
+                    v.dispatch_cmd(ConsoleCmd::CopyAllFiltered, w, cx);
+                });
+                let clip_all = cx
+                    .update(|cx| cx.read_from_clipboard().and_then(|i| i.text()))
+                    .unwrap_or_default();
+                assert!(clip_all.contains("RenkuOS kernel_x86_64 booted"));
+                assert!(clip_all.contains("mail_daemon"));
+
+                // 3. Menu open blocks table nav & search typing; Escape closes menu BEFORE search
+                dispatch(cx, key_down("f", None, alt_mod()));
+                dispatch(cx, plain_key("k", Some("k")));
+                let sel_before = handle.update(cx, |v, _, _| v.selected_entry_id).unwrap();
+                // Click top menu bar "File" (x = 18, y = 10)
+                dispatch(
+                    cx,
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: gpui::Point::new(px(18.0), px(10.0)),
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                );
+                draw(cx);
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.menu_bar.open_menu).unwrap(),
+                    Some(0),
+                    "clicking File menu must open menu 0"
+                );
+                for nav in ["up", "down", "pageup", "pagedown", "home", "end"] {
+                    dispatch(cx, plain_key(nav, None));
+                }
+                dispatch(cx, plain_key("z", Some("z")));
+                dispatch(cx, plain_key("backspace", None));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.selected_entry_id, sel_before,
+                        "menu open must block all table nav keys"
+                    );
+                    assert_eq!(
+                        v.filter.query, "k",
+                        "menu open must block search typing and backspace"
+                    );
+                });
+
+                // Escape closes menu first without modifying search query or search_focused
+                dispatch(cx, plain_key("escape", None));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.menu_bar.open_menu.is_none(), "Escape must close menu");
+                    assert_eq!(v.filter.query, "k", "Escape must close menu BEFORE search");
+                    assert!(v.search_focused, "Escape closing menu must preserve search_focused");
+                });
+
+                // 4. Open Recent & Clear Recent (clear search filter first so loaded entry is visible)
+                let _ = handle.update(cx, |v, w, cx| {
+                    v.dispatch_cmd(ConsoleCmd::ClearFilters, w, cx);
+                    v.recent_logs.record(sample_log_win.clone());
+                    v.dispatch_cmd(ConsoleCmd::OpenRecent(0), w, cx);
+                });
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.source.clone()).unwrap(),
+                    LogSource::CustomFile(sample_log_win.clone())
+                );
+                // Wait for OpenRecent async load + recent_logs.txt persistence to complete
+                for _ in 0..100 {
+                    let loaded = handle.update(cx, |v, _, _| !v.loading).unwrap();
+                    if loaded && !RecentLogs::load_from_file(&rec_path_win).is_empty() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                let loaded_msg = handle
+                    .update(cx, |v, _, _| {
+                        v.selected_entry().map(|e| e.message.clone())
+                    })
+                    .unwrap();
+                assert_eq!(loaded_msg.as_deref(), Some("Loaded from recent"));
+                assert_eq!(
+                    RecentLogs::load_from_file(&rec_path_win).entries(),
+                    std::slice::from_ref(&sample_log_win)
+                );
+
+                // Clear Recent must empty both in-memory list and persisted recent_logs.txt
+                let _ = handle.update(cx, |v, w, cx| {
+                    v.dispatch_cmd(ConsoleCmd::ClearRecent, w, cx);
+                    assert!(v.recent_logs.is_empty());
+                });
+                for _ in 0..100 {
+                    if RecentLogs::load_from_file(&rec_path_win).is_empty() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                assert!(RecentLogs::load_from_file(&rec_path_win).is_empty());
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(
+            passed.get(),
+            "headless inspector/clipboard/recent/menu test must finish"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
