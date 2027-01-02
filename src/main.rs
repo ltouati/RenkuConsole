@@ -19,6 +19,24 @@ use renku_kit::HaikuTheme;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliOptions {
+    initial_source: LogSource,
+    demo_mode: bool,
+    force_dark: Option<bool>,
+    locale_override: Option<String>,
+    query_arg: Option<String>,
+    use_regex: bool,
+    export_text_out: Option<PathBuf>,
+    export_jsonl_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Run(CliOptions),
+}
+
 fn print_help() {
     println!("Console — Log Viewer & System Console for RenkuOS");
     println!();
@@ -28,7 +46,7 @@ fn print_help() {
     println!("  --query <expr>                         Filter expression (with --export-*)");
     println!("  --regex                                Treat --query as regex");
     println!("  --export-text <path>                   Headlessly filter & export plain text");
-    println!("  --export-jsonl <path>                  Headlessly filter & export JSONL");
+    println!("  --export-jsonl <path>                  Headlessly filter & export JSON Lines");
     println!("  --demo                                 Load realistic sample logs");
     println!("  --dark / --light                       Force Dark or Light theme");
     println!("  --locale <locale>                      Override locale (en, de, es, fr, ja)");
@@ -47,7 +65,84 @@ fn parse_source_arg(val: &str) -> Result<LogSource, String> {
     }
 }
 
-fn load_entries_for_export(source: &LogSource, demo: bool) -> Result<Vec<renku_console::model::LogEntry>, String> {
+fn parse_cli_args<I, S>(iter: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut opts = CliOptions {
+        initial_source: LogSource::LiveSyslog,
+        demo_mode: false,
+        force_dark: None,
+        locale_override: None,
+        query_arg: None,
+        use_regex: false,
+        export_text_out: None,
+        export_jsonl_out: None,
+    };
+
+    let mut args = iter.into_iter().map(Into::into);
+    let mut positional_only = false;
+    while let Some(arg) = args.next() {
+        if positional_only {
+            opts.initial_source = LogSource::CustomFile(PathBuf::from(arg));
+            continue;
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "--demo" => opts.demo_mode = true,
+            "--dark" => opts.force_dark = Some(true),
+            "--light" => opts.force_dark = Some(false),
+            "--regex" => opts.use_regex = true,
+            "--locale" => match args.next() {
+                Some(v) if !v.is_empty() => opts.locale_override = Some(v),
+                _ => return Err("--locale requires a value (en, de, es, fr, ja)".to_string()),
+            },
+            "--query" => match args.next() {
+                Some(v) => opts.query_arg = Some(v),
+                None => return Err("--query requires an expression".to_string()),
+            },
+            "--export-text" => match args.next() {
+                Some(p) if !p.is_empty() => opts.export_text_out = Some(PathBuf::from(p)),
+                _ => return Err("--export-text requires a path".to_string()),
+            },
+            "--export-jsonl" => match args.next() {
+                Some(p) if !p.is_empty() => opts.export_jsonl_out = Some(PathBuf::from(p)),
+                _ => return Err("--export-jsonl requires a path".to_string()),
+            },
+            "--source" => match args.next() {
+                Some(val) => opts.initial_source = parse_source_arg(&val)?,
+                None => {
+                    return Err(
+                        "--source requires a value (syslog, kernel, crashes, old)".to_string()
+                    );
+                }
+            },
+            "--file" => match args.next() {
+                Some(p) if !p.is_empty() => {
+                    opts.initial_source = LogSource::CustomFile(PathBuf::from(p));
+                }
+                _ => return Err("--file requires a path".to_string()),
+            },
+            other if !other.starts_with('-') => {
+                opts.initial_source = LogSource::CustomFile(PathBuf::from(other));
+            }
+            unknown => {
+                return Err(format!(
+                    "Unknown option '{unknown}'. Run with --help for usage."
+                ));
+            }
+        }
+    }
+
+    Ok(CliAction::Run(opts))
+}
+
+fn load_entries_for_export(
+    source: &LogSource,
+    demo: bool,
+) -> Result<Vec<renku_console::model::LogEntry>, String> {
     if demo {
         return Ok(demo_entries());
     }
@@ -95,69 +190,20 @@ fn load_entries_for_export(source: &LogSource, demo: bool) -> Result<Vec<renku_c
 }
 
 fn main() -> ExitCode {
-    let mut initial_source = LogSource::LiveSyslog;
-    let mut demo_mode = false;
-    let mut force_dark: Option<bool> = None;
-    let mut locale_override: Option<String> = None;
-    let mut query_arg: Option<String> = None;
-    let mut use_regex = false;
-    let mut export_text_out: Option<PathBuf> = None;
-    let mut export_jsonl_out: Option<PathBuf> = None;
-
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                print_help();
-                return ExitCode::SUCCESS;
-            }
-            "--demo" => demo_mode = true,
-            "--dark" => force_dark = Some(true),
-            "--light" => force_dark = Some(false),
-            "--regex" => use_regex = true,
-            "--locale" => locale_override = args.next(),
-            "--query" => query_arg = args.next(),
-            "--export-text" => match args.next() {
-                Some(p) => export_text_out = Some(PathBuf::from(p)),
-                None => {
-                    eprintln!("Error: --export-text requires a path");
-                    return ExitCode::FAILURE;
-                }
-            },
-            "--export-jsonl" => match args.next() {
-                Some(p) => export_jsonl_out = Some(PathBuf::from(p)),
-                None => {
-                    eprintln!("Error: --export-jsonl requires a path");
-                    return ExitCode::FAILURE;
-                }
-            },
-            "--source" => match args.next() {
-                Some(val) => match parse_source_arg(&val) {
-                    Ok(src) => initial_source = src,
-                    Err(e) => {
-                        eprintln!("Error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => {
-                    eprintln!("Error: --source requires a value (syslog, kernel, crashes, old)");
-                    return ExitCode::FAILURE;
-                }
-            },
-            "--file" => {
-                if let Some(p) = args.next() {
-                    initial_source = LogSource::CustomFile(PathBuf::from(p));
-                }
-            }
-            other if !other.starts_with('-') => {
-                initial_source = LogSource::CustomFile(PathBuf::from(other));
-            }
-            _ => {}
+    let opts = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(CliAction::Help) => {
+            print_help();
+            return ExitCode::SUCCESS;
         }
-    }
+        Ok(CliAction::Run(o)) => o,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    if export_text_out.is_some() || export_jsonl_out.is_some() {
-        let entries = match load_entries_for_export(&initial_source, demo_mode) {
+    if opts.export_text_out.is_some() || opts.export_jsonl_out.is_some() {
+        let entries = match load_entries_for_export(&opts.initial_source, opts.demo_mode) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[ERROR] load entries failed: {e}");
@@ -165,10 +211,10 @@ fn main() -> ExitCode {
             }
         };
         let mut filter = LogFilter::default();
-        if let Some(q) = query_arg {
+        if let Some(q) = opts.query_arg {
             filter.query = q;
         }
-        filter.use_regex = use_regex;
+        filter.use_regex = opts.use_regex;
         let compiled = filter.compile();
         if let renku_console::filter::CompiledQuery::InvalidRegex(err) = &compiled {
             eprintln!("[ERROR] invalid regex: {err}");
@@ -178,7 +224,7 @@ fn main() -> ExitCode {
             .iter()
             .filter(|e| filter.matches(e, &compiled))
             .collect();
-        if let Some(out) = export_text_out {
+        if let Some(out) = opts.export_text_out {
             match export_entries(&out, &matched, ExportFormat::Text) {
                 Ok(n) => println!("[OK] exported {n} entries (text) -> {}", out.display()),
                 Err(e) => {
@@ -187,7 +233,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        if let Some(out) = export_jsonl_out {
+        if let Some(out) = opts.export_jsonl_out {
             match export_entries(&out, &matched, ExportFormat::JsonLines) {
                 Ok(n) => println!("[OK] exported {n} entries (jsonl) -> {}", out.display()),
                 Err(e) => {
@@ -199,7 +245,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let catalog = Catalog::load_for_locale(locale_override.as_deref());
+    let catalog = Catalog::load_for_locale(opts.locale_override.as_deref());
     let platform = match RenkuPlatform::new(APP_SIGNATURE) {
         Ok(p) => p,
         Err(e) => {
@@ -208,6 +254,9 @@ fn main() -> ExitCode {
         }
     };
 
+    let force_dark = opts.force_dark;
+    let initial_source = opts.initial_source;
+    let demo_mode = opts.demo_mode;
     Application::with_platform(platform).run(move |cx| {
         let mut theme = HaikuTheme::from_system();
         let sys_plain = theme.plain_font_size;
@@ -235,10 +284,11 @@ fn main() -> ExitCode {
         let win_w = (1140.0 * ui_scale).round().min(max_w);
         let win_h = (720.0 * ui_scale).round().min(max_h);
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let window_title = catalog.tr("Console").to_string();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Console".into()),
+                title: Some(window_title.into()),
                 ..Default::default()
             }),
             focus: true,
@@ -268,5 +318,31 @@ mod tests {
         assert_eq!(parse_source_arg("previous"), Ok(LogSource::OldSyslog));
         assert!(parse_source_arg("bogus").is_err());
         assert!(parse_source_arg("").is_err());
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_unknown_flags_and_missing_values() {
+        assert!(parse_cli_args(["--unknown-flag"]).is_err());
+        assert!(parse_cli_args(["-x"]).is_err());
+        assert!(parse_cli_args(["--demo", "--bogus=1"]).is_err());
+        assert!(parse_cli_args(["--locale"]).is_err());
+        assert!(parse_cli_args(["--query"]).is_err());
+        assert!(parse_cli_args(["--file"]).is_err());
+        assert!(parse_cli_args(["--source"]).is_err());
+        assert!(parse_cli_args(["--export-text"]).is_err());
+        assert!(parse_cli_args(["--export-jsonl"]).is_err());
+
+        assert_eq!(parse_cli_args(["--help"]), Ok(CliAction::Help));
+        let parsed = parse_cli_args(["--demo", "--dark", "--locale", "fr", "--", "-odd.log"])
+            .expect("valid CLI args must succeed");
+        match parsed {
+            CliAction::Run(o) => {
+                assert!(o.demo_mode);
+                assert_eq!(o.force_dark, Some(true));
+                assert_eq!(o.locale_override.as_deref(), Some("fr"));
+                assert_eq!(o.initial_source, LogSource::CustomFile(PathBuf::from("-odd.log")));
+            }
+            CliAction::Help => panic!("expected Run"),
+        }
     }
 }

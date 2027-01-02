@@ -1,4 +1,5 @@
 1	en	application/x-vnd.RenkuOS-Console	0
+Console	Console		Console
 File	Console		File
 Edit	Console		Edit
 View	Console		View
@@ -8,7 +9,7 @@ Open Recent	Console		Open Recent
 No Recent Files	Console		No Recent Files
 Clear Recent	Console		Clear Recent
 Export as Plain Text…	Console		Export as Plain Text…
-Export as JSONL…	Console		Export as JSONL…
+Export Structured Log…	Console		Export Structured Log…
 Page Setup…	Console		Page Setup…
 Print…	Console		Print…
 Quit	Console		Quit
@@ -41,7 +42,7 @@ SOURCES	Console		SOURCES
 Live System Log	Console		Live System Log
 Kernel & Boot Log	Console		Kernel & Boot Log
 Crash Reports	Console		Crash Reports
-Previous Syslog	Console		Previous Syslog
+Previous System Log	Console		Previous System Log
 SYSTEM & APP LOGS	Console		SYSTEM & APP LOGS
 TEAMS & SERVICES	Console		TEAMS & SERVICES
 SAVED FILTERS	Console		SAVED FILTERS
@@ -63,10 +64,11 @@ Save Filter Preset	Console		Save Filter Preset
 Enter a name for this filter preset	Console		Enter a name for this filter preset
 Filter name…	Console		Filter name…
 Name cannot be empty	Console		Name cannot be empty
-Showing	Console		Showing
-of	Console		of
-entries	Console		entries
-buffer	Console		buffer
+Showing {shown} of {total} entries • {size} in memory	Console		Showing {shown} of {total} entries • {size} in memory
+{team} (PID {pid})	Console		{team} (PID {pid})
+Exported {count} entries to {path}	Console		Exported {count} entries to {path}
+Printed {count} pages	Console		Printed {count} pages
+File dialog is unavailable	Console		File dialog is unavailable
 Copied entry to clipboard	Console		Copied entry to clipboard
 Copied raw line to clipboard	Console		Copied raw line to clipboard
 Copied filtered entries to clipboard	Console		Copied filtered entries to clipboard
@@ -74,10 +76,7 @@ Saved filter preset	Console		Saved filter preset
 Inserted marker	Console		Inserted marker
 Invalid regex	Console		Invalid regex
 Page Setup updated	Console		Page Setup updated
-Printed	Console		Printed
-pages	Console		pages
 Print failed	Console		Print failed
-Exported	Console		Exported
 Export failed	Console		Export failed
 Open Log File	Console		Open Log File
 Save filter failed	Console		Save filter failed

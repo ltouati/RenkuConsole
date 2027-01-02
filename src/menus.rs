@@ -94,7 +94,7 @@ pub fn build_console_menus(
             Vec::new(),
         ),
         (
-            MenuItem::action(catalog.tr("Export as JSONL…")).with_enabled(st.has_filtered),
+            MenuItem::action(catalog.tr("Export Structured Log…")).with_enabled(st.has_filtered),
             Some(ConsoleCmd::ExportJsonLines),
             Vec::new(),
         ),

@@ -1,4 +1,5 @@
 1	ja	application/x-vnd.RenkuOS-Console	0
+Console	Console		コンソール
 File	Console		ファイル
 Edit	Console		編集
 View	Console		表示
@@ -8,7 +9,7 @@ Open Recent	Console		最近開いたファイル
 No Recent Files	Console		最近のファイルはありません
 Clear Recent	Console		履歴を消去
 Export as Plain Text…	Console		テキストで書き出し…
-Export as JSONL…	Console		JSONLで書き出し…
+Export Structured Log…	Console		構造化ログを書き出し…
 Page Setup…	Console		ページ設定…
 Print…	Console		印刷…
 Quit	Console		終了
@@ -41,7 +42,7 @@ SOURCES	Console		ソース
 Live System Log	Console		システムログ
 Kernel & Boot Log	Console		カーネル・起動ログ
 Crash Reports	Console		クラッシュレポート
-Previous Syslog	Console		前回のシステムログ
+Previous System Log	Console		前回のシステムログ
 SYSTEM & APP LOGS	Console		システム・アプリログ
 TEAMS & SERVICES	Console		プロセス・サービス
 SAVED FILTERS	Console		保存済みフィルタ
@@ -63,10 +64,11 @@ Save Filter Preset	Console		フィルタを保存
 Enter a name for this filter preset	Console		フィルタの名前を入力してください
 Filter name…	Console		フィルタ名…
 Name cannot be empty	Console		名前を入力してください
-Showing	Console		表示中
-of	Console		/
-entries	Console		件
-buffer	Console		バッファ
+Showing {shown} of {total} entries • {size} in memory	Console		{total}件中{shown}件を表示 • メモリ {size}
+{team} (PID {pid})	Console		{team} (プロセスID {pid})
+Exported {count} entries to {path}	Console		{count}件を {path} に書き出しました
+Printed {count} pages	Console		{count}ページ印刷しました
+File dialog is unavailable	Console		ファイルダイアログを利用できません
 Copied entry to clipboard	Console		クリップボードにコピーしました
 Copied raw line to clipboard	Console		生テキストをコピーしました
 Copied filtered entries to clipboard	Console		絞り込み結果をコピーしました
@@ -74,10 +76,7 @@ Saved filter preset	Console		フィルタを保存しました
 Inserted marker	Console		マーカーを挿入しました
 Invalid regex	Console		正規表現が無効です
 Page Setup updated	Console		ページ設定を更新しました
-Printed	Console		印刷完了
-pages	Console		ページ
 Print failed	Console		印刷に失敗しました
-Exported	Console		書き出しました
 Export failed	Console		書き出しに失敗しました
 Open Log File	Console		ログファイルを開く
 Save filter failed	Console		フィルタの保存に失敗しました

@@ -108,3 +108,45 @@ fn cli_demo_export_text_and_jsonl() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_rejects_unknown_flags_with_nonzero_exit() {
+    let bin = env!("CARGO_BIN_EXE_renku-console");
+    for bad in ["--bogus-flag", "-z", "--unknown=1"] {
+        let out = Command::new(bin)
+            .args([bad, "--help"])
+            .output()
+            .expect("run renku-console with unknown flag");
+        assert!(
+            !out.status.success(),
+            "unknown flag '{bad}' must exit non-zero, got {:?}",
+            out.status
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(bad),
+            "stderr must report unknown flag '{bad}', got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn cli_rejects_missing_value_for_value_flags() {
+    let bin = env!("CARGO_BIN_EXE_renku-console");
+    for flag in ["--locale", "--query", "--file", "--export-text", "--export-jsonl"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("run renku-console with missing flag value");
+        assert!(
+            !out.status.success(),
+            "missing value for '{flag}' must exit non-zero, got {:?}",
+            out.status
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag),
+            "stderr must mention '{flag}', got: {stderr}"
+        );
+    }
+}

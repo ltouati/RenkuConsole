@@ -76,6 +76,7 @@ case_mime_registration() {
 }
 
 case_cli_sources_and_exports() {
+  ! /boot/system/apps/Console --unknown-flag 2>/dev/null
   ! /boot/system/apps/Console --source bogus --demo --export-text "$OUT_DIR/bogus.txt" 2>/dev/null
   ! /boot/system/apps/Console --source bogus 2>/dev/null
   test ! -e "$OUT_DIR/bogus.txt"

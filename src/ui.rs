@@ -30,18 +30,25 @@ use renku_console::source::{
 };
 use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition};
 use renku_kit::{
-    ArrowDirection, DialogAction, DialogSpec, HaikuTheme, MenuBarState, ScrollBarState,
-    flush_evicted_kit_images, renku_arrow, renku_dialog_modal_animated, renku_menu_bar_backdrop,
-    renku_menu_bar_height, renku_menu_bar_with_submenus, renku_vertical_scrollbar, user_home_dir,
+    ArrowDirection, CaretBlinkState, DialogAction, DialogSpec, HaikuTheme, MenuBarState,
+    ScrollBarState, flush_evicted_kit_images, renku_arrow, renku_dialog_modal_animated,
+    renku_menu_bar_backdrop, renku_menu_bar_height, renku_menu_bar_with_submenus,
+    renku_vertical_scrollbar, user_home_dir,
 };
 use renku_window::print::{PrintJob, print_page_setup};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 const MAX_DRAIN_BATCHES_PER_TICK: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailControl {
+    Running,
+    Paused,
+    Stopped,
+}
 
 #[derive(Debug, Clone)]
 struct SaveFilterDialog {
@@ -96,18 +103,21 @@ pub struct ConsoleView {
     show_inspector: bool,
     inspector_mode: InspectorMode,
     search_focused: bool,
+    search_caret: CaretBlinkState,
+    dialog_caret: CaretBlinkState,
     menu_bar: MenuBarState,
     open_submenu: Option<usize>,
     save_dialog: Option<SaveFilterDialog>,
     status_toast: Option<(String, Instant)>,
+    toast_task: Option<gpui::Task<()>>,
     crash_count: usize,
     table_scroll: ScrollBarState,
     sidebar_scroll: ScrollBarState,
     inspector_scroll: ScrollBarState,
     active_drag: Option<(DragTarget, f32)>,
     tail_rx: Option<mpsc::Receiver<Vec<LogEntry>>>,
-    tail_stop_tx: Option<mpsc::SyncSender<()>>,
-    tail_paused: Arc<AtomicBool>,
+    tail_ctrl: Option<Arc<(Mutex<TailControl>, Condvar)>>,
+    tail_poll_task: Option<gpui::Task<()>>,
     settings_path: Option<PathBuf>,
     recent_logs_path: Option<PathBuf>,
     print_settings: Option<Vec<u8>>,
@@ -181,18 +191,21 @@ impl ConsoleView {
             show_inspector: true,
             inspector_mode: InspectorMode::Formatted,
             search_focused: false,
+            search_caret: CaretBlinkState::new(),
+            dialog_caret: CaretBlinkState::new(),
             menu_bar: MenuBarState::new(Vec::new()),
             open_submenu: None,
             save_dialog: None,
             status_toast: None,
+            toast_task: None,
             crash_count: 0,
             table_scroll: ScrollBarState::new(),
             sidebar_scroll: ScrollBarState::new(),
             inspector_scroll: ScrollBarState::new(),
             active_drag: None,
             tail_rx: None,
-            tail_stop_tx: None,
-            tail_paused: Arc::new(AtomicBool::new(false)),
+            tail_ctrl: None,
+            tail_poll_task: None,
             settings_path,
             recent_logs_path,
             print_settings: None,
@@ -204,35 +217,6 @@ impl ConsoleView {
         };
 
         view.load_source_async(initial_source, demo_mode, cx);
-
-        // Background UI wakeup loop: drains live tail batches and expires toasts.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                let keep_going = this
-                    .update(cx, |view, cx| {
-                        let added = view.drain_tail();
-                        let toast_expired = view
-                            .status_toast
-                            .as_ref()
-                            .is_some_and(|(_, ts)| ts.elapsed() > Duration::from_secs(4));
-                        if toast_expired {
-                            view.status_toast = None;
-                        }
-                        if added || toast_expired {
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-
         view
     }
 
@@ -240,32 +224,101 @@ impl ConsoleView {
         safe_ui_scale(self.theme.plain_font_size)
     }
 
-    fn stop_tail_worker(&mut self) {
-        if let Some(tx) = self.tail_stop_tx.take() {
-            let _ = tx.try_send(());
-        }
-        self.tail_rx = None;
+    fn is_live_tailing(&self) -> bool {
+        self.streaming
+            && !self.demo_mode
+            && self.source.supports_live_tail()
+            && self.tail_rx.is_some()
     }
 
-    fn start_tail_worker(&mut self, mut reader: TailReader, source_label: String) {
+    fn set_tail_control(&self, next: TailControl) {
+        if let Some(ctrl) = &self.tail_ctrl {
+            let (lock, cvar) = &**ctrl;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state = next;
+            cvar.notify_all();
+        }
+    }
+
+    fn sync_tail_polling(&mut self, cx: &mut Context<Self>) {
+        if self.is_live_tailing() {
+            if self.tail_poll_task.is_none() {
+                self.tail_poll_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        let keep_going = this
+                            .update(cx, |view, cx| {
+                                if !view.is_live_tailing() {
+                                    view.tail_poll_task = None;
+                                    return false;
+                                }
+                                if view.drain_tail() {
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.tail_poll_task = None;
+        }
+    }
+
+    fn stop_tail_worker(&mut self) {
+        self.set_tail_control(TailControl::Stopped);
+        self.tail_ctrl = None;
+        self.tail_rx = None;
+        self.tail_poll_task = None;
+    }
+
+    fn start_tail_worker(
+        &mut self,
+        mut reader: TailReader,
+        source_label: String,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_tail_worker();
+        if self.demo_mode || !self.source.supports_live_tail() {
+            return;
+        }
         let (tx, rx) = mpsc::sync_channel::<Vec<LogEntry>>(4);
-        let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
-        let paused = Arc::clone(&self.tail_paused);
+        let initial_state = if self.streaming {
+            TailControl::Running
+        } else {
+            TailControl::Paused
+        };
+        let ctrl = Arc::new((Mutex::new(initial_state), Condvar::new()));
+        let ctrl_worker = Arc::clone(&ctrl);
         let spawn_res = std::thread::Builder::new()
             .name("renku-console-tail".into())
             .spawn(move || {
+                let (lock, cvar) = &*ctrl_worker;
                 loop {
-                    // Exit cleanly on both explicit stop signal AND channel disconnect.
-                    if !matches!(
-                        stop_rx.recv_timeout(Duration::from_millis(500)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    // Park indefinitely at 0 Hz while streaming is paused.
+                    while *state == TailControl::Paused {
+                        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if *state == TailControl::Stopped {
                         break;
                     }
-                    if paused.load(Ordering::Relaxed) {
+                    let (guard, _) = cvar
+                        .wait_timeout(state, Duration::from_millis(500))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard == TailControl::Stopped {
+                        break;
+                    }
+                    if *guard == TailControl::Paused {
                         continue;
                     }
+                    drop(guard);
                     match reader.read_new_entries(&source_label) {
                         Ok(batch) if !batch.is_empty() => {
                             if tx.send(batch).is_err() {
@@ -278,8 +331,26 @@ impl ConsoleView {
             });
         if spawn_res.is_ok() {
             self.tail_rx = Some(rx);
-            self.tail_stop_tx = Some(stop_tx);
+            self.tail_ctrl = Some(ctrl);
+            self.sync_tail_polling(cx);
         }
+    }
+
+    fn set_search_focused(&mut self, focused: bool) {
+        if focused {
+            if !self.search_focused {
+                self.search_caret.reset();
+            }
+            self.search_focused = true;
+        } else {
+            self.search_focused = false;
+            self.search_caret.disarm();
+        }
+    }
+
+    fn close_save_filter_dialog(&mut self) {
+        self.save_dialog = None;
+        self.dialog_caret.disarm();
     }
 
     fn load_source_async(&mut self, source: LogSource, demo_mode: bool, cx: &mut Context<Self>) {
@@ -297,8 +368,7 @@ impl ConsoleView {
         self.filter.kernel_only = matches!(source, LogSource::KernelBoot);
         self.loading = true;
         self.auto_scroll = true;
-        self.tail_paused.store(!self.streaming, Ordering::Relaxed);
-        let can_tail = source.supports_live_tail();
+        let can_tail = source.supports_live_tail() && !demo_mode;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -318,7 +388,10 @@ impl ConsoleView {
                     view.buffer.push(entry);
                 }
                 if let Some(err) = payload.error {
-                    view.set_toast(format!("{}: {}", view.catalog.tr("Failed to open log"), err));
+                    view.set_toast(
+                        format!("{}: {}", view.catalog.tr("Failed to open log"), err),
+                        cx,
+                    );
                 }
                 // Only record custom file into RecentLogs AFTER open_regular_nofollow succeeded!
                 if let Some(valid_path) = payload.loaded_custom_path {
@@ -328,8 +401,9 @@ impl ConsoleView {
                 view.rebuild_filtered();
                 view.jump_to_live_end();
                 if let Some((reader, label)) = payload.tail_reader {
-                    view.tail_paused.store(!view.streaming, Ordering::Relaxed);
-                    view.start_tail_worker(reader, label);
+                    view.start_tail_worker(reader, label, cx);
+                } else {
+                    view.sync_tail_polling(cx);
                 }
                 cx.notify();
             });
@@ -424,11 +498,25 @@ impl ConsoleView {
         self.buffer.get_by_id(target)
     }
 
-    fn set_toast(&mut self, msg: impl Into<String>) {
+    fn set_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.status_toast = Some((sanitize_log_text(&msg.into()), Instant::now()));
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |view, cx| {
+                let expired = view
+                    .status_toast
+                    .as_ref()
+                    .is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_secs(4));
+                if expired {
+                    view.status_toast = None;
+                    view.toast_task = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
-    fn insert_marker(&mut self) {
+    fn insert_marker(&mut self, cx: &mut Context<Self>) {
         self.marker_seq = self.marker_seq.saturating_add(1);
         let ts = current_local_hms();
         let label = format!("{} #{}", self.catalog.tr("Marker"), self.marker_seq);
@@ -437,7 +525,7 @@ impl ConsoleView {
         self.selected_entry_id = Some(id);
         self.auto_scroll = true;
         self.table_scroll.offset = self.table_scroll.max_offset();
-        self.set_toast(self.catalog.tr("Inserted marker").to_string());
+        self.set_toast(self.catalog.tr("Inserted marker").to_string(), cx);
     }
 
     fn toggle_streaming(&mut self, cx: &mut Context<Self>) {
@@ -445,7 +533,12 @@ impl ConsoleView {
             return;
         }
         self.streaming = !self.streaming;
-        self.tail_paused.store(!self.streaming, Ordering::Relaxed);
+        self.set_tail_control(if self.streaming {
+            TailControl::Running
+        } else {
+            TailControl::Paused
+        });
+        self.sync_tail_polling(cx);
         // If resuming when no worker exists yet (e.g., initial file did not exist on load),
         // initialize a fresh TailReader at EOF on the background executor (zero UI-thread I/O).
         if self.streaming
@@ -469,7 +562,7 @@ impl ConsoleView {
                         && view.tail_rx.is_none()
                         && let Ok((reader, label)) = res
                     {
-                        view.start_tail_worker(reader, label);
+                        view.start_tail_worker(reader, label, cx);
                         cx.notify();
                     }
                 });
@@ -527,10 +620,9 @@ impl ConsoleView {
         };
         let title = match format {
             ExportFormat::Text => self.catalog.tr("Export as Plain Text…").to_string(),
-            ExportFormat::JsonLines => self.catalog.tr("Export as JSONL…").to_string(),
+            ExportFormat::JsonLines => self.catalog.tr("Export Structured Log…").to_string(),
         };
-        let ok_word = self.catalog.tr("Exported").to_string();
-        let entries_word = self.catalog.tr("entries").to_string();
+        let unavailable_msg = self.catalog.tr("File dialog is unavailable").to_string();
         let fail_word = self.catalog.tr("Export failed").to_string();
 
         cx.spawn(async move |this, cx| {
@@ -538,7 +630,9 @@ impl ConsoleView {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let Some(target) = run_haiku_filepanel_save(&title, default_name)? else {
+                    let Some(target) =
+                        run_haiku_filepanel_save(&title, default_name, &unavailable_msg)?
+                    else {
                         return Ok(None);
                     };
                     let refs: Vec<&LogEntry> = entries.iter().collect();
@@ -550,12 +644,20 @@ impl ConsoleView {
                 view.exporting = false;
                 view.active_filepanel = false;
                 match outcome {
-                    Ok(Some((target, n))) => view.set_toast(format!(
-                        "{ok_word} {n} {entries_word} -> {}",
-                        target.display()
-                    )),
+                    Ok(Some((target, n))) => {
+                        let count_str = n.to_string();
+                        let path_str = target.display().to_string();
+                        let msg = view.catalog.tr_fmt(
+                            "Exported {count} entries to {path}",
+                            &[
+                                ("{count}", count_str.as_str()),
+                                ("{path}", path_str.as_str()),
+                            ],
+                        );
+                        view.set_toast(msg, cx);
+                    }
                     Ok(None) => {}
-                    Err(e) => view.set_toast(format!("{fail_word}: {e}")),
+                    Err(e) => view.set_toast(format!("{fail_word}: {e}"), cx),
                 }
                 cx.notify();
             });
@@ -584,10 +686,10 @@ impl ConsoleView {
                 match res {
                     Ok(Some(bytes)) => {
                         view.print_settings = Some(bytes);
-                        view.set_toast(ok_msg);
+                        view.set_toast(ok_msg, cx);
                     }
                     Ok(None) => {}
-                    Err(e) => view.set_toast(format!("{fail_prefix}: {e}")),
+                    Err(e) => view.set_toast(format!("{fail_prefix}: {e}"), cx),
                 }
                 cx.notify();
             });
@@ -611,8 +713,6 @@ impl ConsoleView {
             .take(MAX_PRINT_SNAPSHOT_ENTRIES)
             .filter_map(|&idx| self.buffer.get(idx).cloned())
             .collect();
-        let printed_word = self.catalog.tr("Printed").to_string();
-        let pages_word = self.catalog.tr("pages").to_string();
         let fail_prefix = self.catalog.tr("Print failed").to_string();
         cx.notify();
 
@@ -668,10 +768,15 @@ impl ConsoleView {
                 match result {
                     Ok(Some((spooled, updated))) => {
                         view.print_settings = Some(updated);
-                        view.set_toast(format!("{printed_word} {spooled} {pages_word}"));
+                        let count_str = spooled.to_string();
+                        let msg = view.catalog.tr_fmt(
+                            "Printed {count} pages",
+                            &[("{count}", count_str.as_str())],
+                        );
+                        view.set_toast(msg, cx);
                     }
                     Ok(None) => {}
-                    Err(e) => view.set_toast(format!("{fail_prefix}: {e}")),
+                    Err(e) => view.set_toast(format!("{fail_prefix}: {e}"), cx),
                 }
                 cx.notify();
             });
@@ -684,7 +789,7 @@ impl ConsoleView {
             LogSource::LiveSyslog => self.catalog.tr("Live System Log").to_string(),
             LogSource::KernelBoot => self.catalog.tr("Kernel & Boot Log").to_string(),
             LogSource::CrashReports => self.catalog.tr("Crash Reports").to_string(),
-            LogSource::OldSyslog => self.catalog.tr("Previous Syslog").to_string(),
+            LogSource::OldSyslog => self.catalog.tr("Previous System Log").to_string(),
             LogSource::CustomFile(p) => sanitize_log_text(
                 &p.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -707,7 +812,8 @@ impl ConsoleView {
             name: suggested,
             error: None,
         });
-        self.search_focused = false;
+        self.dialog_caret.reset();
+        self.set_search_focused(false);
         self.menu_bar.close();
         self.open_submenu = None;
     }
@@ -719,6 +825,7 @@ impl ConsoleView {
         let clean_name = sanitize_log_text(dlg.name.trim());
         if clean_name.is_empty() {
             dlg.error = Some(self.catalog.tr("Name cannot be empty").to_string());
+            self.dialog_caret.reset();
             return;
         }
         let mut excluded: Vec<String> = self.filter.excluded_teams.iter().cloned().collect();
@@ -741,7 +848,7 @@ impl ConsoleView {
         }
         self.saved_filters.push(sf);
         self.active_saved_filter = Some(self.saved_filters.len().saturating_sub(1));
-        self.save_dialog = None;
+        self.close_save_filter_dialog();
 
         if let Some(path) = self.settings_path.clone() {
             let snapshot = self.saved_filters.clone();
@@ -754,15 +861,15 @@ impl ConsoleView {
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     match res {
-                        Ok(()) => view.set_toast(ok_msg),
-                        Err(e) => view.set_toast(format!("{fail_prefix}: {e}")),
+                        Ok(()) => view.set_toast(ok_msg, cx),
+                        Err(e) => view.set_toast(format!("{fail_prefix}: {e}"), cx),
                     }
                     cx.notify();
                 });
             })
             .detach();
         } else {
-            self.set_toast(self.catalog.tr("Saved filter preset").to_string());
+            self.set_toast(self.catalog.tr("Saved filter preset").to_string(), cx);
         }
     }
 
@@ -818,7 +925,7 @@ impl ConsoleView {
                     } else {
                         self.recent_logs.remove(&path);
                         self.persist_recent_logs(cx);
-                        self.set_toast(self.catalog.tr("Failed to open log").to_string());
+                        self.set_toast(self.catalog.tr("Failed to open log").to_string(), cx);
                     }
                 }
             }
@@ -843,13 +950,16 @@ impl ConsoleView {
                         format!("{}\n{}", e.message, e.crash_frames.join("\n"))
                     };
                     cx.write_to_clipboard(ClipboardItem::new_string(payload));
-                    self.set_toast(self.catalog.tr("Copied entry to clipboard").to_string());
+                    self.set_toast(self.catalog.tr("Copied entry to clipboard").to_string(), cx);
                 }
             }
             ConsoleCmd::CopyRawLine => {
                 if let Some(e) = self.selected_entry() {
                     cx.write_to_clipboard(ClipboardItem::new_string(e.raw_line.clone()));
-                    self.set_toast(self.catalog.tr("Copied raw line to clipboard").to_string());
+                    self.set_toast(
+                        self.catalog.tr("Copied raw line to clipboard").to_string(),
+                        cx,
+                    );
                 }
             }
             ConsoleCmd::CopyAllFiltered => {
@@ -861,14 +971,18 @@ impl ConsoleView {
                 if !refs.is_empty() {
                     let (text, count) = format_entries_text(&refs, MAX_CLIPBOARD_BYTES);
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.set_toast(format!(
-                        "{} ({count})",
-                        self.catalog.tr("Copied filtered entries to clipboard")
-                    ));
+                    self.set_toast(
+                        format!(
+                            "{} ({count})",
+                            self.catalog.tr("Copied filtered entries to clipboard")
+                        ),
+                        cx,
+                    );
                 }
             }
             ConsoleCmd::FocusSearch => {
-                self.search_focused = true;
+                self.set_search_focused(true);
+                self.search_caret.reset();
             }
             ConsoleCmd::ClearFilters => self.clear_all_filters(),
             ConsoleCmd::ToggleSidebar => {
@@ -879,7 +993,7 @@ impl ConsoleView {
             }
             ConsoleCmd::JumpToLive => self.jump_to_live_end(),
             ConsoleCmd::ToggleStreaming => self.toggle_streaming(cx),
-            ConsoleCmd::InsertMarker => self.insert_marker(),
+            ConsoleCmd::InsertMarker => self.insert_marker(cx),
             ConsoleCmd::ReloadSource => {
                 let src = self.source.clone();
                 let demo = self.demo_mode;
@@ -911,7 +1025,7 @@ impl ConsoleView {
         if self.save_dialog.is_some() {
             match key {
                 "escape" => {
-                    self.save_dialog = None;
+                    self.close_save_filter_dialog();
                 }
                 "enter" | "return" => {
                     self.confirm_save_filter_dialog(cx);
@@ -920,6 +1034,7 @@ impl ConsoleView {
                     if let Some(ref mut dlg) = self.save_dialog {
                         dlg.name.pop();
                         dlg.error = None;
+                        self.dialog_caret.reset();
                     }
                 }
                 "v" if shortcut_mod => {
@@ -928,6 +1043,7 @@ impl ConsoleView {
                         && append_sanitized_input(&mut dlg.name, &txt, 48)
                     {
                         dlg.error = None;
+                        self.dialog_caret.reset();
                     }
                 }
                 _ if !shortcut_mod => {
@@ -936,6 +1052,7 @@ impl ConsoleView {
                         && append_sanitized_input(&mut dlg.name, ch, 48)
                     {
                         dlg.error = None;
+                        self.dialog_caret.reset();
                     }
                 }
                 _ => {}
@@ -952,9 +1069,10 @@ impl ConsoleView {
                 if !self.filter.query.is_empty() {
                     self.filter.query.clear();
                     self.active_saved_filter = None;
+                    self.search_caret.reset();
                     self.rebuild_filtered();
                 } else {
-                    self.search_focused = false;
+                    self.set_search_focused(false);
                 }
             } else if !self.filter.query.is_empty() {
                 self.filter.query.clear();
@@ -976,6 +1094,7 @@ impl ConsoleView {
                     && append_sanitized_input(&mut self.filter.query, &txt, 128)
                 {
                     self.active_saved_filter = None;
+                    self.search_caret.reset();
                     self.rebuild_filtered();
                     cx.notify();
                 }
@@ -1043,12 +1162,14 @@ impl ConsoleView {
             if key == "backspace" {
                 self.filter.query.pop();
                 self.active_saved_filter = None;
+                self.search_caret.reset();
                 self.rebuild_filtered();
                 cx.notify();
             } else if let Some(ch) = event.keystroke.key_char.as_deref()
                 && append_sanitized_input(&mut self.filter.query, ch, 128)
             {
                 self.active_saved_filter = None;
+                self.search_caret.reset();
                 self.rebuild_filtered();
                 cx.notify();
             }
@@ -1169,7 +1290,13 @@ impl Render for ConsoleView {
             && ts.elapsed() > Duration::from_secs(4)
         {
             self.status_toast = None;
+            self.toast_task = None;
         }
+
+        let search_caret_active =
+            self.search_focused && self.save_dialog.is_none() && self.menu_bar.open_menu.is_none();
+        self.search_caret.ensure(search_caret_active, cx);
+        self.dialog_caret.ensure(self.save_dialog.is_some(), cx);
 
         let pal = self.colors();
         let s = self.ui_scale();
@@ -1208,7 +1335,7 @@ impl Render for ConsoleView {
         };
         let filtered_len = self.filtered_indices.len();
         let total_len = self.buffer.len();
-        let mem_kib = self.buffer.total_bytes() / 1024;
+        let total_bytes = self.buffer.total_bytes();
         let selected_entry = self.selected_entry().cloned();
         let can_stream = self.source.supports_live_tail();
 
@@ -1303,7 +1430,15 @@ impl Render for ConsoleView {
         } else {
             vp_w
         };
-        let filter_bar = self.render_filter_bar(pal, s, filter_bar_h, counts, can_stream, cx);
+        let filter_bar = self.render_filter_bar(
+            pal,
+            s,
+            filter_bar_h,
+            counts,
+            can_stream,
+            search_caret_active,
+            cx,
+        );
         let sidebar_el = self
             .show_sidebar
             .then(|| self.render_sidebar(pal, s, sidebar_w, body_h, &top_teams, cx));
@@ -1321,7 +1456,7 @@ impl Render for ConsoleView {
             self.render_inspector(pal, s, inspector_w, inspector_h, selected_entry.as_ref(), cx)
         });
         let status_bar =
-            self.render_status_bar(pal, s, status_bar_h, filtered_len, total_len, mem_kib);
+            self.render_status_bar(pal, s, status_bar_h, filtered_len, total_len, total_bytes);
 
         let ent_bd = cx.entity().clone();
         let backdrop = renku_menu_bar_backdrop(&self.theme, menu_open, move |_ev, _win, cx| {
@@ -1375,6 +1510,7 @@ impl Render for ConsoleView {
 }
 
 impl ConsoleView {
+    #[allow(clippy::too_many_arguments)]
     fn render_filter_bar(
         &self,
         pal: ConsolePalette,
@@ -1382,6 +1518,7 @@ impl ConsoleView {
         bar_h: f32,
         counts: renku_console::model::SeverityCounts,
         can_stream: bool,
+        search_caret_active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let is_live = can_stream && self.streaming;
@@ -1392,6 +1529,7 @@ impl ConsoleView {
         };
         let search_w = (264.0 * s).round();
         let ctrl_h = (28.0 * s).round();
+        let search_caret_visible = search_caret_active && self.search_caret.is_visible();
 
         div()
             .w_full()
@@ -1417,7 +1555,7 @@ impl ConsoleView {
                     .text_xs()
                     .flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.search_focused = false;
+                        this.set_search_focused(false);
                         this.toggle_streaming(cx);
                         cx.notify();
                     }))
@@ -1511,34 +1649,18 @@ impl ConsoleView {
                             .cursor_text()
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.search_focused = true;
+                                this.set_search_focused(true);
+                                this.search_caret.reset();
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(if self.filter.query.is_empty() {
-                                        pal.muted
-                                    } else {
-                                        pal.text
-                                    }))
-                                    .child(if self.filter.query.is_empty() {
-                                        if self.search_focused {
-                                            "|".to_string()
-                                        } else {
-                                            self.catalog
-                                                .tr("Filter logs (Alt+F, -exclude)…")
-                                                .to_string()
-                                        }
-                                    } else if self.search_focused {
-                                        format!("{}|", self.filter.query)
-                                    } else {
-                                        self.filter.query.clone()
-                                    }),
-                            )
+                            .child(render_text_input_content(
+                                &self.filter.query,
+                                self.catalog.tr("Filter logs (Alt+F, -exclude)…"),
+                                search_caret_active,
+                                search_caret_visible,
+                                pal,
+                                s,
+                            ))
                             .children((!self.filter.query.is_empty()).then(|| {
                                 div()
                                     .id("btn-clear-search")
@@ -1549,6 +1671,7 @@ impl ConsoleView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.filter.query.clear();
                                         this.active_saved_filter = None;
+                                        this.search_caret.reset();
                                         this.rebuild_filtered();
                                         cx.notify();
                                     }))
@@ -1625,7 +1748,7 @@ impl ConsoleView {
             .text_xs()
             .text_color(rgb(fg_color))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.search_focused = false;
+                this.set_search_focused(false);
                 match target {
                     None => this.filter.severities = SeverityMask::ALL,
                     Some(sev) => this.filter.severities.toggle_chip(sev),
@@ -1688,7 +1811,7 @@ impl ConsoleView {
             ),
             SideRow::CoreSource(
                 "src-old",
-                self.catalog.tr("Previous Syslog").to_string(),
+                self.catalog.tr("Previous System Log").to_string(),
                 LogSource::OldSyslog,
                 None,
             ),
@@ -1725,11 +1848,24 @@ impl ConsoleView {
         let start = self.sidebar_scroll.offset;
         let end = (start + vis + 1).min(rows.len());
 
+        let has_sb = self.sidebar_scroll.is_scrollable();
+        let sb_breadth = if has_sb {
+            self.theme.metrics().scrollbar_breadth
+        } else {
+            0.0
+        };
+        let list_w = (sidebar_w - sb_breadth).max(120.0);
+        let pad_base = (8.0 * s).round();
+        let pad_right = ((if has_sb { 12.0 } else { 8.0 }) * s).round();
+
         let mut list_col = div()
+            .w(px(list_w))
             .flex_1()
-            .min_w(px(0.0))
+            .min_w_0()
             .h_full()
-            .p(px((8.0 * s).round()))
+            .pl(px(pad_base))
+            .pr(px(pad_right))
+            .py(px(pad_base))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1746,6 +1882,8 @@ impl ConsoleView {
                 SideRow::Heading(title) => {
                     list_col = list_col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .h(px(item_h))
                             .px(px((6.0 * s).round()))
                             .pt(px((6.0 * s).round()))
@@ -1756,12 +1894,15 @@ impl ConsoleView {
                             .text_color(rgb(pal.muted))
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .text_ellipsis()
                             .child(title.clone()),
                     );
                 }
                 SideRow::SaveHeading(title) => {
                     list_col = list_col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .h(px(item_h))
                             .px(px((6.0 * s).round()))
                             .pt(px((6.0 * s).round()))
@@ -1769,12 +1910,14 @@ impl ConsoleView {
                             .items_center()
                             .justify_between()
                             .gap(px((4.0 * s).round()))
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(0.0))
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(pal.muted))
@@ -1787,6 +1930,7 @@ impl ConsoleView {
                                     .py(px((2.0 * s).round()))
                                     .rounded(px((4.0 * s).round()))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .text_xs()
                                     .text_color(rgb(pal.accent))
@@ -1805,6 +1949,8 @@ impl ConsoleView {
                     list_col = list_col.child(
                         div()
                             .id(*id)
+                            .w_full()
+                            .min_w_0()
                             .h(px(item_h))
                             .px(px((8.0 * s).round()))
                             .rounded(px((6.0 * s).round()))
@@ -1813,6 +1959,7 @@ impl ConsoleView {
                             .items_center()
                             .justify_between()
                             .gap(px((6.0 * s).round()))
+                            .overflow_hidden()
                             .text_xs()
                             .bg(rgb(if active { pal.accent } else { pal.sidebar_bg }))
                             .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
@@ -1824,15 +1971,16 @@ impl ConsoleView {
                                 }
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.search_focused = false;
+                                this.set_search_focused(false);
                                 this.load_source_async(target_clone.clone(), false, cx);
                             }))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(0.0))
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .child(label.clone()),
                             )
                             .children(badge.map(|n| {
@@ -1841,6 +1989,7 @@ impl ConsoleView {
                                     .py(px((1.0 * s).round()))
                                     .rounded_full()
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .bg(rgb(0xDC3545))
                                     .text_color(rgb(0xFFFFFF))
                                     .child(n.to_string())
@@ -1853,12 +2002,15 @@ impl ConsoleView {
                     list_col = list_col.child(
                         div()
                             .id(SharedString::from(format!("disc-{i}")))
+                            .w_full()
+                            .min_w_0()
                             .h(px(item_h))
                             .px(px((8.0 * s).round()))
                             .rounded(px((6.0 * s).round()))
                             .cursor_pointer()
                             .flex()
                             .items_center()
+                            .overflow_hidden()
                             .text_xs()
                             .bg(rgb(if active { pal.accent } else { pal.sidebar_bg }))
                             .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
@@ -1870,15 +2022,16 @@ impl ConsoleView {
                                 }
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.search_focused = false;
+                                this.set_search_focused(false);
                                 this.load_source_async(target.clone(), false, cx);
                             }))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(0.0))
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .child(label.clone()),
                             ),
                     );
@@ -1910,13 +2063,16 @@ impl ConsoleView {
                     list_col = list_col.child(
                         div()
                             .id(SharedString::from(format!("team-{i}")))
+                            .w_full()
+                            .min_w_0()
                             .h(px(item_h))
                             .px(px((8.0 * s).round()))
                             .rounded(px((5.0 * s).round()))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px((4.0 * s).round()))
+                            .gap(px((6.0 * s).round()))
+                            .overflow_hidden()
                             .text_xs()
                             .bg(rgb(row_bg))
                             .text_color(rgb(row_fg))
@@ -1924,12 +2080,13 @@ impl ConsoleView {
                                 div()
                                     .id(SharedString::from(format!("team-inc-{i}")))
                                     .flex_1()
-                                    .min_w(px(0.0))
+                                    .min_w_0()
                                     .cursor_pointer()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.search_focused = false;
+                                        this.set_search_focused(false);
                                         if this
                                             .filter
                                             .team
@@ -1961,6 +2118,8 @@ impl ConsoleView {
                                     .flex_shrink_0()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_color(rgb(if included {
                                                 0xE6F0FF
                                             } else {
@@ -1973,6 +2132,8 @@ impl ConsoleView {
                                             .id(SharedString::from(format!("team-exc-{i}")))
                                             .px(px((5.0 * s).round()))
                                             .rounded(px((4.0 * s).round()))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .cursor_pointer()
                                             .text_color(rgb(if included {
                                                 0xE6F0FF
@@ -1983,7 +2144,7 @@ impl ConsoleView {
                                             }))
                                             .hover(move |st| st.bg(rgb(pal.surface_hover)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.search_focused = false;
+                                                this.set_search_focused(false);
                                                 this.filter.toggle_exclude_team(&team_exc);
                                                 this.active_saved_filter = None;
                                                 this.rebuild_filtered();
@@ -2006,6 +2167,8 @@ impl ConsoleView {
                     list_col = list_col.child(
                         div()
                             .id(SharedString::from(format!("sf-{idx}")))
+                            .w_full()
+                            .min_w_0()
                             .h(px(item_h))
                             .px(px((8.0 * s).round()))
                             .rounded(px((5.0 * s).round()))
@@ -2013,6 +2176,7 @@ impl ConsoleView {
                             .items_center()
                             .justify_between()
                             .gap(px((4.0 * s).round()))
+                            .overflow_hidden()
                             .text_xs()
                             .bg(rgb(if active { pal.accent } else { pal.sidebar_bg }))
                             .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
@@ -2027,12 +2191,13 @@ impl ConsoleView {
                                 div()
                                     .id(SharedString::from(format!("sf-apply-{idx}")))
                                     .flex_1()
-                                    .min_w(px(0.0))
+                                    .min_w_0()
                                     .cursor_pointer()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.search_focused = false;
+                                        this.set_search_focused(false);
                                         this.apply_saved_filter(idx);
                                         cx.notify();
                                     }))
@@ -2043,10 +2208,11 @@ impl ConsoleView {
                                     .id(SharedString::from(format!("sf-del-{idx}")))
                                     .px(px((4.0 * s).round()))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .text_color(rgb(if active { 0xE6F0FF } else { pal.muted }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.search_focused = false;
+                                        this.set_search_focused(false);
                                         this.delete_saved_filter(idx, cx);
                                         cx.notify();
                                     }))
@@ -2057,7 +2223,7 @@ impl ConsoleView {
             }
         }
 
-        let sb = self.sidebar_scroll.is_scrollable().then(|| {
+        let sb = has_sb.then(|| {
             let m = self.theme.metrics();
             let arrows = if self.theme.double_arrows { 4.0 } else { 2.0 };
             let track_h = (body_h - arrows * m.scrollbar_breadth).max(m.min_knob_size);
@@ -2090,6 +2256,7 @@ impl ConsoleView {
                     cx.notify();
                 }),
             )
+            .flex_shrink_0()
         });
 
         div()
@@ -2117,7 +2284,7 @@ impl ConsoleView {
         can_stream: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let col_level = (64.0 * s).round();
+        let col_level = (76.0 * s).round();
         let col_time = (78.0 * s).round();
         let col_team = (178.0 * s).round();
         let col_gap = (10.0 * s).round();
@@ -2192,15 +2359,36 @@ impl ConsoleView {
                     .child(self.catalog.tr("Loading logs…").to_string()),
             );
         } else if self.filtered_indices.is_empty() {
+            let filter_active = self.filter.is_active();
             rows_col = rows_col.child(
                 div()
                     .size_full()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap(px((10.0 * s).round()))
                     .text_xs()
                     .text_color(rgb(pal.muted))
-                    .child(self.catalog.tr("No matching log entries").to_string()),
+                    .child(self.catalog.tr("No matching log entries").to_string())
+                    .when(filter_active, |col| {
+                        col.child(
+                            div()
+                                .id("btn-empty-clear-filters")
+                                .px(px((12.0 * s).round()))
+                                .py(px((6.0 * s).round()))
+                                .rounded(px((6.0 * s).round()))
+                                .bg(rgb(pal.accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_search_focused(false);
+                                    this.clear_all_filters();
+                                    cx.notify();
+                                }))
+                                .child(self.catalog.tr("Clear Filters").to_string()),
+                        )
+                    }),
             );
         } else {
             for row_idx in start..end {
@@ -2226,7 +2414,7 @@ impl ConsoleView {
                             .gap(px((8.0 * s).round()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.search_focused = false;
+                                this.set_search_focused(false);
                                 this.selected_entry_id = Some(entry_id);
                                 this.auto_scroll = false;
                                 this.inspector_scroll.offset = 0;
@@ -2256,7 +2444,7 @@ impl ConsoleView {
                     pal.bg
                 };
                 let sev_color = entry.severity.color_rgb();
-                let sev_label = entry.severity.short_label();
+                let sev_label = self.catalog.tr(entry.severity.label()).to_string();
                 let ts = entry.timestamp.clone();
                 let team = match entry.pid {
                     Some(p) => format!("{}[{p}]", entry.team),
@@ -2277,7 +2465,7 @@ impl ConsoleView {
                         .text_xs()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.search_focused = false;
+                            this.set_search_focused(false);
                             this.selected_entry_id = Some(entry_id);
                             this.auto_scroll = false;
                             this.inspector_scroll.offset = 0;
@@ -2289,11 +2477,13 @@ impl ConsoleView {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .px(px((6.0 * s).round()))
                                         .py(px((2.0 * s).round()))
                                         .rounded(px((4.0 * s).round()))
+                                        .whitespace_nowrap()
                                         .bg(rgb(sev_color))
                                         .text_color(rgb(0xFFFFFF))
                                         .child(sev_label),
@@ -2351,7 +2541,7 @@ impl ConsoleView {
                 .gap(px((6.0 * s).round()))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.search_focused = false;
+                    this.set_search_focused(false);
                     this.jump_to_live_end();
                     cx.notify();
                 }))
@@ -2402,6 +2592,7 @@ impl ConsoleView {
                     cx.notify();
                 }),
             )
+            .flex_shrink_0()
         };
 
         div()
@@ -2556,7 +2747,10 @@ impl ConsoleView {
                             .child(if entry.is_marker {
                                 entry.message.clone()
                             } else {
-                                format!("{} (PID {pid_str})", entry.team)
+                                self.catalog.tr_fmt(
+                                    "{team} (PID {pid})",
+                                    &[("{team}", entry.team.as_str()), ("{pid}", pid_str.as_str())],
+                                )
                             }),
                     )
                     .child(
@@ -2596,7 +2790,7 @@ impl ConsoleView {
                                 pal.border
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.search_focused = false;
+                                this.set_search_focused(false);
                                 this.inspector_mode = InspectorMode::Formatted;
                                 this.inspector_scroll.offset = 0;
                                 cx.notify();
@@ -2624,7 +2818,7 @@ impl ConsoleView {
                                 pal.border
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.search_focused = false;
+                                this.set_search_focused(false);
                                 this.inspector_mode = InspectorMode::Raw;
                                 this.inspector_scroll.offset = 0;
                                 cx.notify();
@@ -2644,7 +2838,7 @@ impl ConsoleView {
                             .text_xs()
                             .text_color(rgb(pal.text))
                             .on_click(cx.listener(|this, _, win, cx| {
-                                this.search_focused = false;
+                                this.set_search_focused(false);
                                 this.dispatch_cmd(ConsoleCmd::CopyEntry, win, cx);
                             }))
                             .child(copy_label.to_string()),
@@ -2712,6 +2906,7 @@ impl ConsoleView {
                     cx.notify();
                 }),
             )
+            .flex_shrink_0()
         });
 
         div()
@@ -2750,7 +2945,7 @@ impl ConsoleView {
         bar_h: f32,
         filtered_len: usize,
         total_len: usize,
-        mem_kib: usize,
+        total_bytes: usize,
     ) -> impl IntoElement + use<> {
         let is_err = self.regex_error.is_some();
         let left_text = self
@@ -2760,12 +2955,16 @@ impl ConsoleView {
             .or_else(|| self.status_toast.as_ref().map(|(msg, _)| msg.clone()))
             .unwrap_or_else(|| self.resolved_source_path.clone());
 
-        let right_text = format!(
-            "{} {filtered_len} {} {total_len} {}  •  {mem_kib} KiB {}",
-            self.catalog.tr("Showing"),
-            self.catalog.tr("of"),
-            self.catalog.tr("entries"),
-            self.catalog.tr("buffer"),
+        let shown_str = filtered_len.to_string();
+        let total_str = total_len.to_string();
+        let size_str = format_memory_size(total_bytes);
+        let right_text = self.catalog.tr_fmt(
+            "Showing {shown} of {total} entries • {size} in memory",
+            &[
+                ("{shown}", shown_str.as_str()),
+                ("{total}", total_str.as_str()),
+                ("{size}", size_str.as_str()),
+            ],
         );
 
         div()
@@ -2814,11 +3013,6 @@ impl ConsoleView {
             .action(DialogAction::standard(self.catalog.tr("Cancel")))
             .action(DialogAction::default_action(self.catalog.tr("Save")));
 
-        let display_val = if dlg.name.is_empty() {
-            self.catalog.tr("Filter name…").to_string()
-        } else {
-            format!("{}|", dlg.name)
-        };
         let body = div()
             .w_full()
             .h(px((32.0 * s).round()))
@@ -2830,14 +3024,15 @@ impl ConsoleView {
             .flex()
             .items_center()
             .overflow_hidden()
-            .whitespace_nowrap()
             .text_xs()
-            .text_color(rgb(if dlg.name.is_empty() {
-                pal.muted
-            } else {
-                pal.text
-            }))
-            .child(display_val);
+            .child(render_text_input_content(
+                &dlg.name,
+                self.catalog.tr("Filter name…"),
+                true,
+                self.dialog_caret.is_visible(),
+                pal,
+                s,
+            ));
 
         let ent_dlg = cx.entity().clone();
         Some(renku_dialog_modal_animated(
@@ -2850,12 +3045,83 @@ impl ConsoleView {
                     if action_idx == 1 {
                         this.confirm_save_filter_dialog(cx);
                     } else {
-                        this.save_dialog = None;
+                        this.close_save_filter_dialog();
                     }
                     cx.notify();
                 });
             },
         ))
+    }
+}
+
+/// Shared single-line text input content with native 500ms blinking caret
+/// (`CaretBlinkState`). When empty and focused, renders the blinking caret
+/// BEFORE the placeholder text without hiding the hint.
+fn render_text_input_content(
+    text: &str,
+    placeholder: &str,
+    focused: bool,
+    caret_visible: bool,
+    pal: ConsolePalette,
+    s: f32,
+) -> gpui::Div {
+    let caret_h = (14.0 * s).round();
+    let caret_w = (1.5 * s).max(1.5);
+    let make_caret = || {
+        div()
+            .flex_shrink_0()
+            .w(px(caret_w))
+            .h(px(caret_h))
+            .when(caret_visible, |c| c.bg(rgb(pal.text)))
+    };
+
+    if text.is_empty() {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .when(focused, |row| row.child(make_caret().mr(px(2.0))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(pal.muted))
+                    .child(placeholder.to_string()),
+            )
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(pal.text))
+                    .child(text.to_string()),
+            )
+            .when(focused, |row| row.child(make_caret().ml(px(1.0))))
+    }
+}
+
+/// Format log memory usage cleanly for desktop users without raw `KiB` jargon.
+fn format_memory_size(bytes: usize) -> String {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * 1024;
+    if bytes == 0 {
+        "0 KB".to_string()
+    } else if bytes < KB {
+        "< 1 KB".to_string()
+    } else if bytes < MB {
+        format!("{} KB", bytes / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
     }
 }
 
@@ -3062,29 +3328,11 @@ fn wrap_inspector_text(text: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
-/// Format current local `HH:MM:SS` matching Haiku `/var/log/syslog` timestamps,
-/// falling back to UTC if `/bin/date` is unavailable.
+/// Format current local `HH:MM:SS` in-process via `jiff::Zoned::now()` matching
+/// Haiku `/var/log/syslog` timestamps without spawning a `/bin/date` subprocess.
 fn current_local_hms() -> String {
-    if let Ok(out) = std::process::Command::new("/bin/date")
-        .arg("+%H:%M:%S")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.len() == 8 && s.as_bytes()[2] == b':' && s.as_bytes()[5] == b':' {
-            return s;
-        }
-    }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    let now = jiff::Zoned::now();
+    format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
 }
 
 fn sanitize_dialog_title(title: &str) -> String {
@@ -3177,10 +3425,14 @@ fn run_haiku_filepanel_open(title: &str) -> Option<PathBuf> {
     parse_filepanel_output(code, &buf)
 }
 
-fn run_haiku_filepanel_save(title: &str, default_name: &str) -> Result<Option<PathBuf>, String> {
+fn run_haiku_filepanel_save(
+    title: &str,
+    default_name: &str,
+    unavailable_msg: &str,
+) -> Result<Option<PathBuf>, String> {
     let bin = Path::new("/boot/system/bin/filepanel");
     if !is_regular_file_nofollow(bin) {
-        return Err("Haiku filepanel is unavailable".to_string());
+        return Err(unavailable_msg.to_string());
     }
     let safe_title = sanitize_dialog_title(title);
     let mut cmd = std::process::Command::new(bin);
@@ -4344,5 +4596,428 @@ mod tests {
             "headless inspector/clipboard/recent/menu test must finish"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn current_local_hms_and_memory_size_format_cleanly() {
+        let hms = current_local_hms();
+        let parts: Vec<&str> = hms.split(':').collect();
+        assert_eq!(parts.len(), 3, "expected HH:MM:SS, got {hms}");
+        assert!(parts.iter().all(|p| p.len() == 2));
+        let h: u32 = parts[0].parse().expect("valid hour");
+        let m: u32 = parts[1].parse().expect("valid minute");
+        let s: u32 = parts[2].parse().expect("valid second");
+        assert!(h < 24 && m < 60 && s < 60);
+
+        assert_eq!(format_memory_size(0), "0 KB");
+        assert_eq!(format_memory_size(512), "< 1 KB");
+        assert_eq!(format_memory_size(4096), "4 KB");
+        assert_eq!(format_memory_size(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
+        assert!(!format_memory_size(4096).contains("KiB"));
+    }
+
+    #[test]
+    fn headless_caret_blink_arm_disarm_and_empty_clear_filters() {
+        let platform = gpui_renku::RenkuPlatform::new_headless_software(20);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        let mut v =
+                            ConsoleView::new(theme, catalog, LogSource::LiveSyslog, true, window, cx);
+                        init_demo_state_sync(&mut v, None, None);
+                        v
+                    })
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: gpui::PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    for ev in click_at(x, y) {
+                        dispatch(cx, ev);
+                    }
+                };
+
+                // 1. Both carets start disarmed (0 Hz idle) when unfocused
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(
+                        !v.search_caret.is_timer_armed(),
+                        "unfocused search caret must be disarmed (0 Hz)"
+                    );
+                    assert!(
+                        !v.dialog_caret.is_timer_armed(),
+                        "closed modal caret must be disarmed (0 Hz)"
+                    );
+                });
+
+                // 2. Focusing search via Alt+F arms search_caret; Escape blurs & disarms to 0 Hz
+                dispatch(cx, key_down("f", None, alt_mod()));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.search_focused);
+                    assert!(
+                        v.search_caret.is_timer_armed(),
+                        "focused search caret must be armed"
+                    );
+                    assert!(!v.dialog_caret.is_timer_armed());
+                });
+
+                dispatch(cx, plain_key("escape", None));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(!v.search_focused);
+                    assert!(
+                        !v.search_caret.is_timer_armed(),
+                        "blurred search caret must disarm to 0 Hz"
+                    );
+                });
+
+                // 3. Opening Save Filter modal arms dialog_caret & disarms search_caret; Escape disarms
+                dispatch(cx, key_down("f", None, alt_mod()));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.open_save_filter_dialog();
+                    cx.notify();
+                });
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.save_dialog.is_some());
+                    assert!(
+                        !v.search_caret.is_timer_armed(),
+                        "opening modal must disarm search caret"
+                    );
+                    assert!(
+                        v.dialog_caret.is_timer_armed(),
+                        "open Save Filter modal must arm dialog caret"
+                    );
+                });
+
+                dispatch(cx, plain_key("escape", None));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.save_dialog.is_none());
+                    assert!(
+                        !v.dialog_caret.is_timer_armed(),
+                        "closing modal must disarm dialog caret to 0 Hz"
+                    );
+                });
+
+                // 4. Empty results state shows Clear Filters button when filters are active
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.filter.query = "zzzz_guaranteed_no_match_999".to_string();
+                    v.rebuild_filtered();
+                    assert!(v.filtered_indices.is_empty());
+                    assert!(v.filter.is_active());
+                    cx.notify();
+                });
+                draw(cx);
+
+                // Table center is around x = 240 + (900 / 2) = 690, y ~ 290..350
+                let mut cleared = false;
+                for y in (260..360).step_by(10) {
+                    click(cx, 690.0, y as f32);
+                    if handle
+                        .update(cx, |v, _, _| !v.filter.is_active() && v.filtered_indices.len() == 13)
+                        .unwrap()
+                    {
+                        cleared = true;
+                        break;
+                    }
+                }
+                assert!(
+                    cleared,
+                    "clicking empty-state Clear Filters button must clear active filters and restore rows"
+                );
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(
+            passed.get(),
+            "headless caret blink and empty-state Clear Filters test must finish"
+        );
+    }
+
+    #[test]
+    fn headless_idle_polling_suppressed_when_demo_static_or_paused() {
+        let tmp = std::env::temp_dir().join(format!(
+            "renku_console_idle_poll_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let live_log = tmp.join("live_tail.log");
+        std::fs::write(&live_log, "USER 'tail_test'[11]: Initial live line\n").unwrap();
+
+        let platform = gpui_renku::RenkuPlatform::new_headless_software(300);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+        let live_log_win = live_log.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        let mut v =
+                            ConsoleView::new(theme, catalog, LogSource::LiveSyslog, true, window, cx);
+                        init_demo_state_sync(&mut v, None, None);
+                        v
+                    })
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+
+                // 1. --demo mode must have 0 Hz polling (no GPUI poll task, no tail thread)
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.tail_poll_task.is_none(), "--demo must not poll");
+                    assert!(v.tail_ctrl.is_none(), "--demo must not spawn tail worker");
+                });
+
+                // 2. Static sources (CrashReports & OldSyslog) must have 0 Hz polling
+                for static_src in [LogSource::CrashReports, LogSource::OldSyslog] {
+                    let _ = handle.update(cx, |v, _, cx| {
+                        v.load_source_async(static_src, false, cx);
+                    });
+                    for _ in 0..100 {
+                        if handle.update(cx, |v, _, _| !v.loading).unwrap() {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+                    let _ = handle.update(cx, |v, _, _| {
+                        assert!(
+                            v.tail_poll_task.is_none(),
+                            "static source {:?} must not run GPUI poll timer",
+                            v.source
+                        );
+                        assert!(
+                            v.tail_ctrl.is_none(),
+                            "static source {:?} must not run tail thread",
+                            v.source
+                        );
+                    });
+                }
+
+                // 3. Live custom log starts polling; pausing suppresses GPUI poll & parks worker at 0 Hz
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.load_source_async(LogSource::CustomFile(live_log_win.clone()), false, cx);
+                });
+                for _ in 0..100 {
+                    if handle.update(cx, |v, _, _| !v.loading).unwrap() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.is_live_tailing());
+                    assert!(v.tail_poll_task.is_some(), "live source must poll while streaming");
+                    let ctrl = v.tail_ctrl.as_ref().expect("live source must have tail worker");
+                    assert_eq!(*ctrl.0.lock().unwrap(), TailControl::Running);
+                });
+
+                // Pause streaming -> 0 Hz GPUI poll + worker parked in TailControl::Paused
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.toggle_streaming(cx);
+                    assert!(!v.streaming);
+                    assert!(
+                        v.tail_poll_task.is_none(),
+                        "paused streaming must drop GPUI poll timer (0 Hz)"
+                    );
+                    let ctrl = v.tail_ctrl.as_ref().expect("worker stays parked for instant resume");
+                    assert_eq!(*ctrl.0.lock().unwrap(), TailControl::Paused);
+                });
+
+                // Resume streaming -> GPUI poll re-armed & worker wakes immediately
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.toggle_streaming(cx);
+                    assert!(v.streaming);
+                    assert!(
+                        v.tail_poll_task.is_some(),
+                        "resumed streaming must re-arm GPUI poll timer"
+                    );
+                    let ctrl = v.tail_ctrl.as_ref().unwrap();
+                    assert_eq!(*ctrl.0.lock().unwrap(), TailControl::Running);
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless idle polling test must finish");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_sidebar_scrollbar_clearance_at_hidpi_2880x1800() {
+        let platform = gpui_renku::RenkuPlatform::new_headless_software(20);
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(2880.0), px(1800.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let mut theme = HaikuTheme::light();
+                    theme.plain_font_size = 24.0; // s = 2.0 HiDPI
+                    theme.bold_font_size = 24.0;
+                    window.set_rem_size(px(32.0));
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        let mut v =
+                            ConsoleView::new(theme, catalog, LogSource::LiveSyslog, true, window, cx);
+                        init_demo_state_sync(&mut v, None, None);
+                        // Add long team name + enough discovered logs to force sidebar scrollbar visible
+                        v.buffer.push(LogEntry {
+                            id: 0,
+                            timestamp: "12:01:00".into(),
+                            severity: Severity::Info,
+                            team: "RenkuControlCenterLongServiceName".into(),
+                            pid: Some(404),
+                            message: "Status update".into(),
+                            raw_line: "Status update".into(),
+                            source_label: "syslog".into(),
+                            is_kernel: false,
+                            is_marker: false,
+                            crash_frames: Vec::new(),
+                        });
+                        for i in 0..24 {
+                            v.discovered_logs.push(DiscoveredLog {
+                                label: format!("service_with_long_name_{i:02}.log"),
+                                path: PathBuf::from(format!("/var/log/service_{i:02}.log")),
+                            });
+                        }
+                        v.rebuild_filtered();
+                        v
+                    })
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: gpui::PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    for ev in click_at(x, y) {
+                        dispatch(cx, ev);
+                    }
+                };
+
+                draw(cx);
+                let (sb_visible, sb_breadth, sidebar_w) = handle
+                    .update(cx, |v, _, _| {
+                        let s = v.ui_scale();
+                        (
+                            v.sidebar_scroll.is_scrollable(),
+                            v.theme.metrics().scrollbar_breadth,
+                            (240.0 * s).round(),
+                        )
+                    })
+                    .unwrap();
+                assert!(
+                    sb_visible,
+                    "sidebar must have active scrollbar to verify scrollbar gutter clearance"
+                );
+                // Scroll sidebar down so TEAMS & SERVICES rows are visible in the viewport
+                let _ = handle.update(cx, |v, _, cx| {
+                    v.sidebar_scroll.offset = 25;
+                    cx.notify();
+                });
+                draw(cx);
+
+                // Click strictly to the LEFT of the scrollbar (x < sidebar_w - sb_breadth)
+                // to verify the "-" exclude button on team rows is completely unclipped by the scrollbar.
+                let max_safe_x = (sidebar_w - sb_breadth - 8.0) as i32;
+                let min_probe_x = (sidebar_w - sb_breadth - 90.0) as i32;
+                let mut excluded_team = false;
+                for y in (140..1700).step_by(28) {
+                    for x in (min_probe_x..=max_safe_x).step_by(10) {
+                        click(cx, x as f32, y as f32);
+                        if handle
+                            .update(cx, |v, _, _| !v.filter.excluded_teams.is_empty())
+                            .unwrap()
+                        {
+                            excluded_team = true;
+                            break;
+                        }
+                    }
+                    if excluded_team {
+                        break;
+                    }
+                }
+                assert!(
+                    excluded_team,
+                    "team '-' exclude button must remain clickable inside list_w (left of scrollbar at x <= {max_safe_x})"
+                );
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(
+            passed.get(),
+            "headless HiDPI 2880x1800 sidebar scrollbar clearance test must finish"
+        );
     }
 }

@@ -1,4 +1,5 @@
 1	fr	application/x-vnd.RenkuOS-Console	0
+Console	Console		Console
 File	Console		Fichier
 Edit	Console		Édition
 View	Console		Affichage
@@ -8,7 +9,7 @@ Open Recent	Console		Récemment ouverts
 No Recent Files	Console		Aucun fichier récent
 Clear Recent	Console		Effacer l’historique
 Export as Plain Text…	Console		Exporter en texte…
-Export as JSONL…	Console		Exporter en JSONL…
+Export Structured Log…	Console		Exporter le journal structuré…
 Page Setup…	Console		Mise en page…
 Print…	Console		Imprimer…
 Quit	Console		Quitter
@@ -41,7 +42,7 @@ SOURCES	Console		SOURCES
 Live System Log	Console		Journal système
 Kernel & Boot Log	Console		Noyau et démarrage
 Crash Reports	Console		Rapports de plantage
-Previous Syslog	Console		Journal précédent
+Previous System Log	Console		Journal système précédent
 SYSTEM & APP LOGS	Console		JOURNAUX SYSTÈME ET APPS
 TEAMS & SERVICES	Console		PROCESSUS ET SERVICES
 SAVED FILTERS	Console		FILTRES ENREGISTRÉS
@@ -63,10 +64,11 @@ Save Filter Preset	Console		Enregistrer le filtre
 Enter a name for this filter preset	Console		Entrez un nom pour ce filtre
 Filter name…	Console		Nom du filtre…
 Name cannot be empty	Console		Le nom ne peut pas être vide
-Showing	Console		Affichage de
-of	Console		sur
-entries	Console		entrées
-buffer	Console		tampon
+Showing {shown} of {total} entries • {size} in memory	Console		{shown} sur {total} entrées • {size} en mémoire
+{team} (PID {pid})	Console		{team} (ID {pid})
+Exported {count} entries to {path}	Console		{count} entrées exportées vers {path}
+Printed {count} pages	Console		{count} pages imprimées
+File dialog is unavailable	Console		Boîte de dialogue de fichiers indisponible
 Copied entry to clipboard	Console		Entrée copiée dans le presse-papiers
 Copied raw line to clipboard	Console		Ligne brute copiée
 Copied filtered entries to clipboard	Console		Entrées filtrées copiées
@@ -74,10 +76,7 @@ Saved filter preset	Console		Filtre enregistré
 Inserted marker	Console		Marqueur inséré
 Invalid regex	Console		Regex invalide
 Page Setup updated	Console		Mise en page enregistrée
-Printed	Console		Imprimé
-pages	Console		pages
 Print failed	Console		Échec de l’impression
-Exported	Console		Exporté
 Export failed	Console		Échec de l’exportation
 Open Log File	Console		Ouvrir un journal
 Save filter failed	Console		Échec de l’enregistrement du filtre
